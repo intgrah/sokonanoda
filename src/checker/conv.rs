@@ -15,14 +15,6 @@ fn rigid_head_eq(hx: RigidHead, hy: RigidHead) -> bool {
     }
 }
 
-#[inline]
-fn is_cacheable(kind: VT) -> bool {
-    matches!(
-        kind,
-        VT::Pi | VT::Lam | VT::Unfold | VT::Recursor | VT::QuotConst
-    )
-}
-
 type ProbePairs = smallvec::SmallVec<[(V, V); 8]>;
 
 impl TypeChecker<'_, '_> {
@@ -93,42 +85,36 @@ impl TypeChecker<'_, '_> {
     #[inline]
     fn unify_general<const RIGID: bool>(&mut self, depth: u32, x: V, y: V) -> bool {
         let (kx, ky) = (self.vals().kind(x), self.vals().kind(y));
-        let cacheable = is_cacheable(kx) || is_cacheable(ky);
         let neg_eligible = kx != VT::Lam && ky != VT::Lam;
-        if cacheable {
-            let (xa, ya) = (x, y);
-            let cache_key = if xa < ya { (xa, ya) } else { (ya, xa) };
-            if self.tc_cache.conv_cache_pos.contains(&cache_key) {
-                return true;
-            }
-            if RIGID && neg_eligible {
-                if self.tc_cache.conv_cache_neg.contains(&cache_key) {
-                    return false;
-                }
-                if self.tc_cache.probe_depth > 0
-                    && self.tc_cache.conv_cache_neg_probe.contains(&cache_key)
-                {
-                    self.tc_cache.probe_exhausted = true;
-                    return false;
-                }
-            }
-            let outer = std::mem::replace(&mut self.tc_cache.probe_exhausted, false);
-            let result = self.unify_no_cache::<RIGID>(depth, x, y);
-            let truncated = self.tc_cache.probe_exhausted;
-            self.tc_cache.probe_exhausted = outer | truncated;
-            if result {
-                self.tc_cache.conv_cache_pos.insert(cache_key);
-            } else if RIGID && neg_eligible {
-                if truncated {
-                    self.tc_cache.conv_cache_neg_probe.insert(cache_key);
-                } else {
-                    self.tc_cache.conv_cache_neg.insert(cache_key);
-                }
-            }
-            result
-        } else {
-            self.unify_no_cache::<RIGID>(depth, x, y)
+        let cache_key = if x < y { (x, y) } else { (y, x) };
+        if self.tc_cache.conv_cache_pos.contains(&cache_key) {
+            return true;
         }
+        if RIGID && neg_eligible {
+            if self.tc_cache.conv_cache_neg.contains(&cache_key) {
+                return false;
+            }
+            if self.tc_cache.probe_depth > 0
+                && self.tc_cache.conv_cache_neg_probe.contains(&cache_key)
+            {
+                self.tc_cache.probe_exhausted = true;
+                return false;
+            }
+        }
+        let outer = std::mem::replace(&mut self.tc_cache.probe_exhausted, false);
+        let result = self.unify_no_cache::<RIGID>(depth, x, y);
+        let truncated = self.tc_cache.probe_exhausted;
+        self.tc_cache.probe_exhausted = outer | truncated;
+        if result {
+            self.tc_cache.conv_cache_pos.insert(cache_key);
+        } else if RIGID && neg_eligible {
+            if truncated {
+                self.tc_cache.conv_cache_neg_probe.insert(cache_key);
+            } else {
+                self.tc_cache.conv_cache_neg.insert(cache_key);
+            }
+        }
+        result
     }
 
     const PROBE_CAP: u32 = 2048;
