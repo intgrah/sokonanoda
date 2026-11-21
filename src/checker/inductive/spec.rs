@@ -12,7 +12,6 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
     /// than the mutuals, because we need to determine the target for the block codom
     /// and some other stuff.
     fn check_inductive_spec_0th(&mut self, uparams: LevelsId, st: &mut InductiveCheckState) {
-        self.tc_cache.clear();
         let (ind_name, ind_ty) = st
             .all_inductives_incl_specialized
             .first()
@@ -26,7 +25,6 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         while let Some(Value::Pi { domain, body, .. }) = self.force_pi(depth, cur) {
             if i < st.local_params.len() {
                 let stored = st.local_params[i];
-                self.tc_cache.clear();
                 let expected = self.eval(depth, env, stored);
                 ensure!(self.def_eq_at(depth, domain, expected), "def_eq failed");
             } else {
@@ -57,7 +55,6 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         name: NameId,
         ty: ExprId,
     ) {
-        self.tc_cache.clear();
         let mut depth = 0u32;
         let mut cur = self.value_of(ty);
         let mut indices = Vec::new();
@@ -100,7 +97,6 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         );
     }
     fn large_elim_test_aux(&mut self, ctor_type_cursor: ExprId, mut rem_params: usize) -> bool {
-        self.tc_cache.clear();
         let mut depth = 0u32;
         let mut cur = self.value_of(ctor_type_cursor);
         let mut non_prop_levels: Vec<u32> = Vec::new();

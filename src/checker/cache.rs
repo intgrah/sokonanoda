@@ -7,10 +7,10 @@ use crate::checker::value::{E, LsubId, V, Vals};
 use crate::term::hash::GOLDEN;
 use crate::term::id::{ExprId, LevelId, LevelsId, NameId};
 
-pub(crate) const PRUNE_DM_LEN: usize = 1 << 14;
-pub(crate) const PRUNE_DM_SHIFT: u32 = 64 - 14;
+pub(crate) const PRUNE_DM_LEN: usize = 1 << 16;
+pub(crate) const PRUNE_DM_SHIFT: u32 = 64 - 16;
 
-pub(crate) const SESSION_BUDGET: usize = 9 * 1024 * 1024;
+pub(crate) const SESSION_BUDGET: usize = 24 * 1024 * 1024;
 const ARENA_KEEP: usize = 4 * SESSION_BUDGET;
 
 pub(crate) const SMALL: usize = 14;
@@ -37,11 +37,13 @@ impl<T: Copy + Default, const N: usize> Reset for Box<[T; N]> {
 
 macro_rules! caches {
     (@init $small:ident, cap($cap:expr)) => { Reset::with_cap(if $small { SMALL } else { $cap }) };
+    (@init $small:ident, session_cap($cap:expr)) => { Reset::with_cap(if $small { SMALL } else { $cap }) };
     (@init $small:ident, $kind:ident($init:expr)) => { $init };
     (@clear $f:expr, cap($cap:expr)) => { Reset::reset(&mut $f) };
     (@clear $f:expr, memos($init:expr)) => { $f.clear_memos() };
     (@clear $f:expr, $kind:ident($init:expr)) => {};
     (@clear_session $f:expr, cap($cap:expr)) => { Reset::reset_shrink(&mut $f) };
+    (@clear_session $f:expr, session_cap($cap:expr)) => { Reset::reset_shrink(&mut $f) };
     (@clear_session $f:expr, keep($init:expr)) => {};
     (@clear_session $f:expr, session($init:expr)) => { $f = $init };
     (@clear_session $f:expr, memos($init:expr)) => { $f.reset(ARENA_KEEP) };
@@ -122,8 +124,8 @@ caches! {
         #[cap(SESSION)] open_eval_cache: PtrMap<(E, ExprId), V>,
         #[cap(SESSION)] type_cache: PtrMap<(E, ExprId), CachedType>,
         #[cap(SESSION)] quote_cache: PtrMap<(V, u32), ExprId>,
-        #[cap(SMALL)] level_subs: PtrMap<(LevelsId, LevelsId), LsubId>,
-        #[cap(0)] prune_dm: Box<[(u64, E, E); PRUNE_DM_LEN]>,
+        #[session_cap(SMALL)] level_subs: PtrMap<(LevelsId, LevelsId), LsubId>,
+        #[session_cap(0)] prune_dm: Box<[(u64, E, E); PRUNE_DM_LEN]>,
         #[cap(SMALL)] struct_eta_cache: PtrMap<(V, NameId), Option<V>>,
         #[cap(SMALL)] ind_occ_cache: PtrMap<V, bool>,
         #[memos(Vals::new())] vals: Vals,

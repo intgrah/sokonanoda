@@ -339,6 +339,7 @@ impl<'t> TcCtx<'t> {
         F: FnOnce(&mut TypeChecker<'_, 't>) -> A,
     {
         let env = self.new_env(env_limit);
+        cache.clear();
         let mut tc = TypeChecker::new(self, &env, None, cache);
         f(&mut tc)
     }
@@ -361,6 +362,7 @@ impl<'t> TcCtx<'t> {
             env_limit,
         )
         .with_env_ext(self.env_ext.clone());
+        cache.clear();
         let mut tc = TypeChecker::new(self, &env, None, cache);
         f(&mut tc)
     }

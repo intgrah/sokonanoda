@@ -192,7 +192,6 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         parent_ind_name: NameId,
         ctor_type_cursor: ExprId,
     ) {
-        self.tc_cache.clear();
         let mut depth = 0u32;
         let mut env = EMPTY_ENV;
         let mut cur = self.value_of(ctor_type_cursor);

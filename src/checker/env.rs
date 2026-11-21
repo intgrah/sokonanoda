@@ -195,7 +195,7 @@ pub struct Env<'x> {
     /// This allows us to make the complete environment at parse time, and then control visibility
     /// between threads by only making a particular slice of that environment available to a thread.
     cutoff: usize,
-    env_ext: Option<Arc<DeclarMap>>,
+    derived_declars: Option<Arc<DeclarMap>>,
 }
 
 pub(crate) type DeclarMap = FxIndexMap<NameId, Declar>;
@@ -226,7 +226,7 @@ impl<'x> Env<'x> {
             decl_of,
             temp_declars,
             cutoff,
-            env_ext: None,
+            derived_declars: None,
         }
     }
 
@@ -251,18 +251,18 @@ impl<'x> Env<'x> {
     }
 
     pub fn has_temp_ext(&self) -> bool {
-        self.temp_declars.is_some() || self.env_ext.is_some()
+        self.temp_declars.is_some() || self.derived_declars.is_some()
     }
 
     pub(crate) fn with_env_ext(mut self, env_ext: Option<Arc<DeclarMap>>) -> Self {
-        self.env_ext = env_ext;
+        self.derived_declars = env_ext;
         self
     }
 
     /// Get a declaration, bypassing the temporary extension, only searching in
     /// the persistent set of declarations.
     pub fn get_old_declar(&self, n: NameId) -> Option<&Declar> {
-        if let Some(env_ext) = &self.env_ext
+        if let Some(env_ext) = &self.derived_declars
             && let Some(declar) = env_ext.get(&n)
         {
             return Some(declar);
