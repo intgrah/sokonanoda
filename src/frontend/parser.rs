@@ -271,7 +271,26 @@ pub(crate) fn parse_export_mapped(
 const READ_CHUNK: usize = 1 << 22;
 const READ_AHEAD: usize = 2;
 
+#[derive(Clone, Copy)]
+struct AppRecord {
+    idx: u32,
+    fun: u32,
+    arg: u32,
+}
+
+impl AppRecord {
+    fn apply(self, parser: &mut Parser) {
+        parser.do_app(BackRef::Ie(self.idx), self.fun, self.arg);
+    }
+}
+
+enum Record {
+    App(AppRecord),
+    Text(std::ops::Range<usize>),
+}
+
 struct Block {
+    records: Vec<Record>,
     bytes: Vec<u8>,
     len: usize,
 }
@@ -279,9 +298,48 @@ struct Block {
 impl Block {
     fn new() -> Self {
         Block {
+            records: Vec::new(),
             bytes: vec![0; 2 * READ_CHUNK],
             len: 0,
         }
+    }
+
+    fn decode_apps(&mut self) {
+        self.records.clear();
+        if self.len < 64 * 1024 {
+            self.records.push(Record::Text(0..self.len));
+            return;
+        }
+        let input = &self.bytes[..self.len];
+        let mut pos = 0;
+        let mut raw_start = 0;
+        while pos < input.len() {
+            if input.get(pos + 2) == Some(&b'a')
+                && let Ok((next, app)) = parse_app(input, pos)
+            {
+                if raw_start < pos {
+                    self.records.push(Record::Text(raw_start..pos));
+                }
+                self.records.push(Record::App(app));
+                pos = next;
+                raw_start = next;
+            } else {
+                pos += find_newline(&input[pos..]).map_or(input.len() - pos, |n| n + 1);
+            }
+        }
+        if raw_start < input.len() {
+            self.records.push(Record::Text(raw_start..input.len()));
+        }
+    }
+
+    fn apply(&self, parser: &mut Parser) -> Result<(), Box<dyn Error>> {
+        for record in &self.records {
+            match record {
+                Record::App(app) => app.apply(parser),
+                Record::Text(range) => parser.run_over(&self.bytes[range.clone()])?,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -316,12 +374,14 @@ fn read_blocks<R: Read>(
             next.bytes[..tail.len()].copy_from_slice(tail);
             next.len = tail.len();
             pending.len = last + 1;
+            pending.decode_apps();
             if blocks.send(Ok(mem::replace(&mut pending, next))).is_err() {
                 return;
             }
         }
     }
     if pending.len != 0 {
+        pending.decode_apps();
         let _ = blocks.send(Ok(pending));
     }
 }
@@ -334,15 +394,36 @@ pub(crate) fn parse_export_file<R: Read + Send + 'static>(
     let mut parser = Parser::with_input_len(config, input_len);
     let (blocks_tx, blocks_rx) = sync_channel(READ_AHEAD);
     let (spent_tx, spent_rx) = channel();
-    thread::Builder::new()
+    let reader = thread::Builder::new()
         .name("reader".to_owned())
         .spawn(move || read_blocks(reader, &blocks_tx, &spent_rx))?;
     for block in blocks_rx {
         let block = block?;
-        parser.run_over(&block.bytes[..block.len])?;
+        block.apply(&mut parser)?;
         let _ = spent_tx.send(block);
     }
+    reader
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     parser.finish()
+}
+
+#[inline]
+fn parse_app(s: &[u8], pos: usize) -> Result<(usize, AppRecord), Fallback> {
+    let mut c = Cur {
+        s,
+        fast_end: s.len().saturating_sub(15),
+        i: pos,
+        next: 0,
+    };
+    c.lit(b"{\"app\":{\"arg\":")?;
+    let arg = c.uint_u32()?;
+    c.lit(b",\"fn\":")?;
+    let fun = c.uint_u32()?;
+    c.lit(b"},\"ie\":")?;
+    let i = c.uint_u32()?;
+    c.close(b"}")?;
+    Ok((c.next, AppRecord { idx: i, fun, arg }))
 }
 
 struct Fallback;
@@ -588,10 +669,13 @@ fn uint_slow(s: &[u8], mut i: usize) -> Result<(u64, usize), Fallback> {
         if d > 9 {
             break;
         }
+        if i - start == 19 {
+            return Err(Fallback);
+        }
         x = x * 10 + u64::from(d);
         i += 1;
     }
-    if i == start || i - start > 19 {
+    if i == start {
         return Err(Fallback);
     }
     Ok((x, i))
@@ -795,21 +879,9 @@ impl Parser {
         if s[pos + 2] != b'a' {
             return self.other_line(s, fast_end, pos, idxs);
         }
-        let mut c = Cur {
-            s,
-            fast_end,
-            i: pos,
-            next: 0,
-        };
-        c.lit(b"{\"app\":{\"arg\":")?;
-        let arg = c.uint_u32()?;
-        c.lit(b",\"fn\":")?;
-        let fun = c.uint_u32()?;
-        c.lit(b"},\"ie\":")?;
-        let i = c.uint_u32()?;
-        c.close(b"}")?;
-        self.do_app(BackRef::Ie(i), fun, arg);
-        Ok(c.next)
+        let (next, app) = parse_app(s, pos)?;
+        app.apply(self);
+        Ok(next)
     }
 
     #[inline(never)]
