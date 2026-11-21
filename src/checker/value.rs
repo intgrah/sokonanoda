@@ -353,7 +353,8 @@ pub(crate) const NEAR: u32 = NEAR_VARS as u32;
 #[derive(Clone, Copy)]
 struct CtxNode {
     ty: V,
-    parent: C,
+    run: u32,
+    rest: C,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -441,7 +442,8 @@ impl Vals {
         self.envs.push(NIL_ENV_NODE);
         self.ctxs.push(CtxNode {
             ty: DUMMY,
-            parent: EMPTY_CTX,
+            run: 0,
+            rest: EMPTY_CTX,
         });
     }
 
@@ -892,15 +894,15 @@ impl Vals {
         }
     }
 
-    pub fn ctx_lookup(&self, ctx: C, mut idx: u16) -> Option<V> {
-        let mut cur = ctx;
-        while cur != EMPTY_CTX {
-            let n = at(&self.ctxs, cur.index());
-            if idx == 0 {
-                return Some(n.ty);
+    pub fn ctx_lookup(&self, mut ctx: C, idx: u16) -> Option<V> {
+        let mut offset = u32::from(idx);
+        while ctx != EMPTY_CTX {
+            let n = at(&self.ctxs, ctx.index());
+            if offset < n.run {
+                return Some(at(&self.ctxs, (ctx.0 - offset) as usize).ty);
             }
-            idx -= 1;
-            cur = n.parent;
+            offset -= n.run;
+            ctx = n.rest;
         }
         None
     }
@@ -1245,7 +1247,13 @@ impl Vals {
 
     pub(crate) fn ctx_extend(&mut self, parent: C, ty: V) -> C {
         let id = CtxId(next_id(self.ctxs.len()));
-        self.ctxs.push(CtxNode { ty, parent });
+        let (run, rest) = if parent.0 + 1 == id.0 {
+            let prev = at(&self.ctxs, parent.index());
+            (prev.run + 1, prev.rest)
+        } else {
+            (1, parent)
+        };
+        self.ctxs.push(CtxNode { ty, run, rest });
         id
     }
 }
