@@ -108,7 +108,7 @@ impl<'a> Promoter<'a> {
         if let Some(&expr) = self.exprs.get(&e) {
             return expr;
         }
-        let mut node = self.source.exprs.items[e.index()];
+        let mut node = self.source.exprs.items[e.index()].unpack(e, &self.source.wide_loose);
         node.expr = node.expr.map_children(|e, _| self.expr(e));
         node.expr = match node.expr {
             Expr::Sort { level } => Expr::Sort {
@@ -133,7 +133,7 @@ impl<'a> Promoter<'a> {
             },
             expr => expr,
         };
-        let result = ExprId::new(self.target.exprs.intern(node), false);
+        let result = ExprId::new(self.target.intern_expr(node), false);
         self.exprs.insert(e, result);
         result
     }

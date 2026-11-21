@@ -7,7 +7,7 @@ use crate::checker::env::{DeclarMap, Env, EnvLimit};
 use crate::checker::relevance::{Sig, SigTemplate};
 use crate::checker::tc::TypeChecker;
 use crate::config::Config;
-use crate::term::expr::{Expr, ExprNode};
+use crate::term::expr::{Expr, ExprNode, StoredExpr};
 use crate::term::hash::{FxHashMap, FxHashSet, GOLDEN};
 use crate::term::id::{ANON, BigId, ExprId, LOCAL, LevelId, LevelsId, NameId, StrId, ZERO};
 use crate::term::intern::{NameCache, Terms};
@@ -185,8 +185,8 @@ pub struct TcCtx<'t> {
     pub(crate) export_file: &'t ExportFile,
     pub(crate) arena: &'t Bump,
     global: &'t Terms,
-    global_exprs: &'t [ExprNode],
-    expr_bases: [*const ExprNode; 2],
+    global_exprs: &'t [StoredExpr],
+    expr_bases: [*const StoredExpr; 2],
     local: Terms,
     pub(crate) env_ext: Option<Arc<DeclarMap>>,
     pub(crate) expr_cache: ExprCache,
@@ -246,7 +246,7 @@ impl<'t> TcCtx<'t> {
     }
 
     #[inline(always)]
-    pub(crate) fn node(&self, e: ExprId) -> &ExprNode {
+    pub(crate) fn stored(&self, e: ExprId) -> &StoredExpr {
         debug_assert!(
             e.index()
                 < if e.is_local() {
@@ -260,18 +260,25 @@ impl<'t> TcCtx<'t> {
     }
 
     #[inline(always)]
+    pub(crate) fn node(&self, e: ExprId) -> ExprNode {
+        self.stored(e)
+            .unpack(e, &self.terms(e.is_local()).wide_loose)
+    }
+
+    #[inline(always)]
     pub(crate) fn ex(&self, e: ExprId) -> Expr {
-        self.node(e).expr
+        self.stored(e).expr
     }
 
     #[inline(always)]
     pub(crate) fn loose(&self, e: ExprId) -> u16 {
-        self.node(e).loose
+        self.stored(e)
+            .loose(e, &self.terms(e.is_local()).wide_loose)
     }
 
     #[inline(always)]
     pub(crate) fn mask(&self, e: ExprId) -> u64 {
-        self.node(e).mask
+        self.stored(e).mask
     }
 
     #[inline(always)]
@@ -373,7 +380,7 @@ impl<'t> TcCtx<'t> {
     }
 
     pub fn alloc_expr(&mut self, node: ExprNode) -> ExprId {
-        let i = self.local.exprs.intern(node);
+        let i = self.local.intern_expr(node);
         self.expr_bases[1] = local_expr_base(&self.local.exprs.items);
         ExprId::new(i, true)
     }
@@ -455,17 +462,17 @@ impl<'t> TcCtx<'t> {
     }
 
     pub fn mk_app(&mut self, fun: ExprId, arg: ExprId) -> ExprId {
-        let node = ExprNode::app(fun, self.node(fun), arg, self.node(arg));
+        let node = ExprNode::app(fun, &self.node(fun), arg, &self.node(arg));
         self.alloc_expr(node)
     }
 
     pub fn mk_lambda(&mut self, binder_type: ExprId, body: ExprId) -> ExprId {
-        let node = ExprNode::lambda(binder_type, self.node(binder_type), body, self.node(body));
+        let node = ExprNode::lambda(binder_type, &self.node(binder_type), body, &self.node(body));
         self.alloc_expr(node)
     }
 
     pub fn mk_pi(&mut self, binder_type: ExprId, body: ExprId) -> ExprId {
-        let node = ExprNode::pi(binder_type, self.node(binder_type), body, self.node(body));
+        let node = ExprNode::pi(binder_type, &self.node(binder_type), body, &self.node(body));
         self.alloc_expr(node)
     }
 
@@ -478,18 +485,18 @@ impl<'t> TcCtx<'t> {
     ) -> ExprId {
         let node = ExprNode::let_(
             binder_type,
-            self.node(binder_type),
+            &self.node(binder_type),
             val,
-            self.node(val),
+            &self.node(val),
             body,
-            self.node(body),
+            &self.node(body),
             nondep,
         );
         self.alloc_expr(node)
     }
 
     pub fn mk_proj(&mut self, ty_name: NameId, idx: u16, structure: ExprId) -> ExprId {
-        let node = ExprNode::proj(ty_name, idx, structure, self.node(structure));
+        let node = ExprNode::proj(ty_name, idx, structure, &self.node(structure));
         self.alloc_expr(node)
     }
 
@@ -523,6 +530,6 @@ impl<'t> TcCtx<'t> {
     }
 }
 
-fn local_expr_base(items: &[ExprNode]) -> *const ExprNode {
+fn local_expr_base(items: &[StoredExpr]) -> *const StoredExpr {
     items.as_ptr().wrapping_sub(LOCAL as usize)
 }

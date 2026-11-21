@@ -735,7 +735,7 @@ impl Parser {
         levels_by_idx.push(Some(zero));
         terms.exprs.items.reserve(input_len / 48);
         let quot_type = ExprId::new(
-            terms.exprs.intern(ExprNode::leaf(Expr::Sort { level: ZERO })),
+            terms.intern_expr(ExprNode::leaf(Expr::Sort { level: ZERO })),
             false,
         );
         Self {
@@ -772,7 +772,7 @@ impl Parser {
 
     #[inline(always)]
     fn push_expr(&mut self, expected: BackRef, node: ExprNode) {
-        let id = ExprId::new(self.terms.exprs.push(node), false);
+        let id = ExprId::new(self.terms.push_expr(node), false);
         let idx = expected.index();
         if idx == id.raw() - 1 && self.exprs_by_idx.is_none() {
             return;
@@ -832,8 +832,8 @@ impl Parser {
     }
 
     #[inline(always)]
-    fn node(&self, e: ExprId) -> &ExprNode {
-        &self.terms.exprs.items[e.index()]
+    fn node(&self, e: ExprId) -> ExprNode {
+        self.terms.exprs.items[e.index()].unpack(e, &self.terms.wide_loose)
     }
 
     #[inline(never)]
@@ -1227,7 +1227,7 @@ impl Parser {
     fn do_app(&mut self, idx: BackRef, fun: u32, arg: u32) {
         let fun = self.get_expr(fun);
         let arg = self.get_expr(arg);
-        let node = ExprNode::app(fun, self.node(fun), arg, self.node(arg));
+        let node = ExprNode::app(fun, &self.node(fun), arg, &self.node(arg));
         self.push_expr(idx, node);
     }
 
@@ -1244,7 +1244,7 @@ impl Parser {
     fn do_lambda(&mut self, idx: BackRef, binder_type: u32, body: u32) {
         let binder_type = self.get_expr(binder_type);
         let body = self.get_expr(body);
-        let node = ExprNode::lambda(binder_type, self.node(binder_type), body, self.node(body));
+        let node = ExprNode::lambda(binder_type, &self.node(binder_type), body, &self.node(body));
         self.push_expr(idx, node);
     }
 
@@ -1252,7 +1252,7 @@ impl Parser {
     fn do_pi(&mut self, idx: BackRef, binder_type: u32, body: u32) {
         let binder_type = self.get_expr(binder_type);
         let body = self.get_expr(body);
-        let node = ExprNode::pi(binder_type, self.node(binder_type), body, self.node(body));
+        let node = ExprNode::pi(binder_type, &self.node(binder_type), body, &self.node(body));
         self.push_expr(idx, node);
     }
 
@@ -1263,11 +1263,11 @@ impl Parser {
         let body = self.get_expr(body);
         let node = ExprNode::let_(
             binder_type,
-            self.node(binder_type),
+            &self.node(binder_type),
             val,
-            self.node(val),
+            &self.node(val),
             body,
-            self.node(body),
+            &self.node(body),
             nondep,
         );
         self.push_expr(idx, node);
@@ -1278,7 +1278,7 @@ impl Parser {
         let proj_idx = u16::try_from(proj_idx).expect("projection index does not fit in u16");
         let ty_name = self.get_name(type_name);
         let structure = self.get_expr(struct_);
-        let node = ExprNode::proj(ty_name, proj_idx, structure, self.node(structure));
+        let node = ExprNode::proj(ty_name, proj_idx, structure, &self.node(structure));
         self.push_expr(idx, node);
     }
 

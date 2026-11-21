@@ -6,7 +6,7 @@ use crate::checker::env::Declar;
 use crate::checker::tc::TypeChecker;
 use crate::checker::value::{Closure, E, Elim, ElimView, RigidHead, S, Spine, V, Value};
 use crate::outcome::{ensure, reject};
-use crate::term::expr::{Expr, ExprNode, SPINE, SpineArgs};
+use crate::term::expr::{Expr, SPINE, SpineArgs, StoredExpr};
 use crate::term::id::{ExprId, LevelId, LevelsId, NameId};
 use std::mem::MaybeUninit;
 
@@ -27,7 +27,7 @@ enum ConstKind {
 impl TypeChecker<'_, '_> {
     #[inline(always)]
     pub(crate) fn eval(&mut self, depth: u32, env: E, e: ExprId) -> V {
-        let node = *self.ctx.node(e);
+        let node = *self.ctx.stored(e);
         if let Expr::Var { dbj_idx } = node.expr {
             return self
                 .vals()
@@ -37,8 +37,8 @@ impl TypeChecker<'_, '_> {
         self.eval_node(depth, env, e, node)
     }
 
-    fn eval_node(&mut self, depth: u32, env: E, e: ExprId, node: ExprNode) -> V {
-        if node.loose == 0 {
+    fn eval_node(&mut self, depth: u32, env: E, e: ExprId, node: StoredExpr) -> V {
+        if node.mask == 0 {
             let Some(ls) = self.vals().env_lsub(env) else {
                 return memo!(
                     self.tc_cache.closed_eval_cache,

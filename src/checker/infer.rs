@@ -5,7 +5,7 @@ use crate::checker::env::Declar;
 use crate::checker::tc::{InferFlag, TypeChecker};
 use crate::checker::value::{C, Closure, E, EMPTY_CTX, EMPTY_ENV, RigidHead, V, Vals, Value};
 use crate::outcome::{ensure, reject};
-use crate::term::expr::{Expr, ExprNode, SPINE};
+use crate::term::expr::{Expr, StoredExpr, SPINE};
 use crate::term::id::{ExprId, LevelId, LevelsId, NameId};
 use std::mem::MaybeUninit;
 
@@ -99,7 +99,7 @@ impl TypeChecker<'_, '_> {
         ctx: C,
         e: ExprId,
     ) -> V {
-        let node = *self.ctx.node(e);
+        let node = *self.ctx.stored(e);
         if let Var { dbj_idx } = node.expr {
             return self
                 .vals()
@@ -117,7 +117,7 @@ impl TypeChecker<'_, '_> {
         env: E,
         ctx: C,
         e: ExprId,
-        node: ExprNode,
+        node: StoredExpr,
     ) -> V {
         match node.expr {
             Var { dbj_idx } => {
@@ -172,10 +172,7 @@ impl TypeChecker<'_, '_> {
 
         let reusable = match self.declar_info {
             Some(info)
-                if flag == Check
-                    && self.ordered_declaration
-                    && node.loose == 0
-                    && !e.is_local() =>
+                if flag == Check && self.ordered_declaration && node.mask == 0 && !e.is_local() =>
             {
                 Some(info.uparams)
             }

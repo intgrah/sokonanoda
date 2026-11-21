@@ -146,20 +146,46 @@ pub struct ExprNode {
 
 const _: () = assert!(size_of::<ExprNode>() == 32);
 
-impl PartialEq for ExprNode {
-    fn eq(&self, o: &Self) -> bool {
-        self.expr == o.expr
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StoredExpr {
+    pub(crate) expr: Expr,
+    pub(crate) mask: u64,
+}
+
+const _: () = assert!(size_of::<StoredExpr>() == 24);
+
+impl StoredExpr {
+    #[inline(always)]
+    pub(crate) fn loose(self, id: ExprId, wide: &FxHashMap<usize, u16>) -> u16 {
+        if self.mask & FAR_VARS != 0 {
+            wide[&id.index()]
+        } else {
+            u16::try_from(u64::BITS - self.mask.leading_zeros()).unwrap()
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn unpack(self, id: ExprId, wide: &FxHashMap<usize, u16>) -> ExprNode {
+        ExprNode {
+            expr: self.expr,
+            loose: self.loose(id, wide),
+            mask: self.mask,
+        }
     }
 }
-impl Eq for ExprNode {}
 
-impl Hash for ExprNode {
+impl PartialEq for StoredExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.expr == other.expr
+    }
+}
+impl Eq for StoredExpr {}
+impl Hash for StoredExpr {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.expr.hash(state);
     }
 }
-
-impl Borrow<Expr> for ExprNode {
+impl Borrow<Expr> for StoredExpr {
     fn borrow(&self) -> &Expr {
         &self.expr
     }
@@ -386,7 +412,7 @@ impl TcCtx<'_> {
     }
 
     pub(crate) fn inst_open(&mut self, e: ExprId, substs: &[ExprId]) -> ExprId {
-        if substs.iter().all(|&s| self.loose(s) == 0) {
+        if substs.iter().all(|&s| self.mask(s) == 0) {
             return self.inst(e, substs);
         }
         self.expr_cache.inst.clear();
@@ -610,7 +636,7 @@ impl TcCtx<'_> {
     }
 
     pub(crate) fn has_loose_bvar_below(&self, e: ExprId, cutoff: u16) -> bool {
-        if cutoff == 0 || self.loose(e) == 0 {
+        if cutoff == 0 || self.mask(e) == 0 {
             return false;
         }
         let expr = self.ex(e);

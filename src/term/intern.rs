@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Jeremy Chen
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::term::expr::ExprNode;
+use crate::term::expr::{ExprNode, FAR_VARS, StoredExpr};
+use crate::term::hash::FxHashMap;
 use crate::term::id::{ANON, LevelId, NameId, StrId};
 use crate::term::level::Level;
 use crate::term::name::{Name, NatRed};
@@ -84,18 +85,43 @@ pub struct Terms {
     pub(crate) names: Interner<Name>,
     pub(crate) levels: Interner<Level>,
     pub(crate) lists: Interner<Box<[LevelId]>>,
-    pub(crate) exprs: Interner<ExprNode>,
+    pub(crate) exprs: Interner<StoredExpr>,
+    pub(crate) wide_loose: FxHashMap<usize, u16>,
     pub(crate) strings: Interner<Box<str>>,
     pub(crate) bignums: Interner<BigUint>,
 }
 
 impl Terms {
+    fn pack(&mut self, node: ExprNode) -> StoredExpr {
+        if node.mask & FAR_VARS != 0 {
+            self.wide_loose.insert(self.exprs.items.len(), node.loose);
+        }
+        StoredExpr {
+            expr: node.expr,
+            mask: node.mask,
+        }
+    }
+
+    pub(crate) fn push_expr(&mut self, node: ExprNode) -> u32 {
+        let packed = self.pack(node);
+        self.exprs.push(packed)
+    }
+
+    pub(crate) fn intern_expr(&mut self, node: ExprNode) -> u32 {
+        if let Some(id) = self.exprs.find(&node.expr) {
+            return id;
+        }
+        let packed = self.pack(node);
+        self.exprs.insert_unique(packed)
+    }
+
     pub(crate) fn with_input_len(input_len: usize) -> Self {
         Self {
             names: Interner::with_capacity(input_len / 1024 + 16),
             levels: Interner::default(),
             lists: Interner::default(),
             exprs: Interner::default(),
+            wide_loose: FxHashMap::default(),
             strings: Interner::with_capacity(input_len / 16384 + 16),
             bignums: Interner::default(),
         }
