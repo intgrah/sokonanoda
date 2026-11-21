@@ -27,12 +27,11 @@ const FAIL_DEPTH: u8 = 7;
 impl TypeChecker<'_, '_> {
     #[inline]
     pub(super) fn note_whnf(&mut self, depth: u32, src: V, res: V, steps: u32) {
-        if steps == 0 {
+        if steps == 0 || self.vals().has_free_bvar(src) {
             return;
         }
-        let closed = self.vals_mut().is_closed(src);
         let k = self.vals_mut().digest(src);
-        if !closed {
+        if k & 1 == 0 {
             return;
         }
         let (fi, fb) = crate::checker::cache::tenure_slot(k);

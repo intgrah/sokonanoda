@@ -239,10 +239,9 @@ struct VNode {
     step: u32,
     whnf: u32,
     ty: u32,
-    key: u64,
 }
 
-const _: () = assert!(size_of::<VNode>() == 40);
+const _: () = assert!(size_of::<VNode>() == 32);
 
 #[inline(always)]
 fn is_spine(n: &VNode) -> bool {
@@ -270,7 +269,6 @@ const BLANK: VNode = VNode {
     step: 0,
     whnf: 0,
     ty: 0,
-    key: 0,
 };
 
 #[inline]
@@ -366,6 +364,7 @@ pub enum Spine {
 
 pub(crate) struct Vals {
     nodes: Vec<VNode>,
+    keys: Vec<u64>,
     table: PtrMap<(u64, u64, u32), V>,
     apps: PtrMap<(V, V), u32>,
     memoized: Vec<V>,
@@ -409,6 +408,7 @@ impl Vals {
     pub(crate) fn new() -> Self {
         let mut vals = Vals {
             nodes: Vec::new(),
+            keys: Vec::new(),
             table: Reset::with_cap(SESSION),
             apps: Reset::with_cap(SESSION),
             memoized: Vec::new(),
@@ -426,6 +426,7 @@ impl Vals {
 
     pub(crate) fn clear(&mut self) {
         self.nodes.clear();
+        self.keys.clear();
         self.table.reset_shrink();
         self.apps.reset_shrink();
         self.memoized.clear();
@@ -464,6 +465,7 @@ impl Vals {
 
     pub(crate) fn reset(&mut self, keep: usize) {
         let held = self.nodes.capacity() * size_of::<VNode>()
+            + self.keys.capacity() * size_of::<u64>()
             + self.envs.capacity() * size_of::<EnvNode>()
             + self.env_slots.capacity() * size_of::<V>()
             + self.ctxs.capacity() * size_of::<CtxNode>()
@@ -477,6 +479,7 @@ impl Vals {
 
     pub(crate) fn used_bytes(&self) -> usize {
         self.nodes.len() * size_of::<VNode>()
+            + self.keys.len() * size_of::<u64>()
             + self.envs.len() * size_of::<EnvNode>()
             + self.env_slots.len() * size_of::<V>()
             + self.ctxs.len() * size_of::<CtxNode>()
@@ -682,12 +685,15 @@ impl Vals {
 
     #[inline]
     pub fn digest(&mut self, v: V) -> u64 {
-        let k = self.node(v).key;
+        let k = self.keys.get(v.index()).copied().unwrap_or(0);
         if k & KEY_PRESENT != 0 {
             return k;
         }
         let k = seal(self.compute_key(v));
-        at_mut(&mut self.nodes, v.index()).key = k;
+        if self.keys.len() <= v.index() {
+            self.keys.resize(v.index() + 1, 0);
+        }
+        self.keys[v.index()] = k;
         k
     }
 
