@@ -5,28 +5,20 @@ use crate::checker::cache::Reset;
 use crate::checker::value::{E, LsubId, V};
 use crate::term::hash::GOLDEN;
 use crate::term::id::{ExprId, LevelId, LevelsId, NameId};
-use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-pub(crate) trait Word: Copy {
-    fn word(self) -> u64;
+pub(crate) trait Key: Copy + Eq {
+    fn hash(self) -> u64;
 }
 
-pub(crate) trait Half: Copy {
+pub(crate) trait Half: Copy + Eq {
     fn half(self) -> u32;
 }
 
 macro_rules! id_keys {
     ($($t:ty),*) => {
         $(
-            impl Word for $t {
-                #[inline(always)]
-                fn word(self) -> u64 {
-                    u64::from(self.raw())
-                }
-            }
-
             impl Half for $t {
                 #[inline(always)]
                 fn half(self) -> u32 {
@@ -53,72 +45,42 @@ impl Half for u32 {
     }
 }
 
-impl Word for u64 {
+impl Key for u64 {
     #[inline(always)]
-    fn word(self) -> u64 {
-        self
+    fn hash(self) -> u64 {
+        self.wrapping_mul(GOLDEN)
     }
 }
 
-#[inline(always)]
-fn pack<A: Half, B: Half>(a: A, b: B) -> u64 {
-    (u64::from(a.half()) << 32) | u64::from(b.half())
-}
-
-pub(crate) trait Key: Copy {
-    type Words: Copy + Eq;
-    fn words(self) -> Self::Words;
-    fn hash(w: &Self::Words) -> u64;
-}
-
-const SECOND: u64 = 0xC2B2_AE3D_27D4_EB4F;
-
-impl<A: Word> Key for A {
-    type Words = [u64; 1];
+impl<A: Half> Key for A {
     #[inline(always)]
-    fn words(self) -> [u64; 1] {
-        [self.word()]
-    }
-    #[inline(always)]
-    fn hash(w: &[u64; 1]) -> u64 {
-        w[0].wrapping_mul(GOLDEN)
+    fn hash(self) -> u64 {
+        u64::from(self.half()).wrapping_mul(GOLDEN)
     }
 }
 
 impl<A: Half, B: Half> Key for (A, B) {
-    type Words = [u64; 1];
     #[inline(always)]
-    fn words(self) -> [u64; 1] {
-        [pack(self.0, self.1)]
-    }
-    #[inline(always)]
-    fn hash(w: &[u64; 1]) -> u64 {
-        w[0].wrapping_mul(GOLDEN)
+    fn hash(self) -> u64 {
+        let bits = (u64::from(self.0.half()) << 32) | u64::from(self.1.half());
+        bits.wrapping_mul(GOLDEN)
     }
 }
+
+const SECOND: u64 = 0xC2B2_AE3D_27D4_EB4F;
 
 impl<A: Half, B: Half, C: Half> Key for (A, B, C) {
-    type Words = [u64; 2];
     #[inline(always)]
-    fn words(self) -> [u64; 2] {
-        [pack(self.0, self.1), u64::from(self.2.half())]
-    }
-    #[inline(always)]
-    fn hash(w: &[u64; 2]) -> u64 {
-        w[0].wrapping_mul(GOLDEN) ^ w[1].wrapping_mul(SECOND)
+    fn hash(self) -> u64 {
+        (self.0, self.1).hash() ^ u64::from(self.2.half()).wrapping_mul(SECOND)
     }
 }
 
-impl Key for (u64, u64, u64) {
-    type Words = [u64; 3];
+impl Key for (u64, u64, u32) {
     #[inline(always)]
-    fn words(self) -> [u64; 3] {
-        [self.0, self.1, self.2]
-    }
-    #[inline(always)]
-    fn hash(w: &[u64; 3]) -> u64 {
-        let h = w[0].wrapping_mul(GOLDEN) ^ w[1].wrapping_mul(SECOND);
-        (h.rotate_left(29) ^ w[2]).wrapping_mul(GOLDEN)
+    fn hash(self) -> u64 {
+        let h = self.0.wrapping_mul(GOLDEN) ^ self.1.wrapping_mul(SECOND);
+        (h.rotate_left(29) ^ u64::from(self.2)).wrapping_mul(GOLDEN)
     }
 }
 
@@ -130,17 +92,16 @@ struct Slot<W: Copy, V: Copy> {
 
 pub(crate) struct PtrMap<K: Key, V: Copy> {
     tags: Vec<u8>,
-    slots: Vec<MaybeUninit<Slot<K::Words, V>>>,
+    slots: Vec<MaybeUninit<Slot<K, V>>>,
     shift: u32,
     epoch: u32,
     len: usize,
     limit: usize,
     floor: usize,
-    _key: PhantomData<K>,
 }
 
 fn grow_limit(n: usize) -> usize {
-    n / 8 * 6
+    n / 8 * 5
 }
 
 const VACANT: u8 = 0;
@@ -148,7 +109,7 @@ const VACANT: u8 = 0;
 static NEXT_EPOCH: AtomicU32 = AtomicU32::new(0);
 
 impl<K: Key, V: Copy> PtrMap<K, V> {
-    fn fresh(n: usize) -> Vec<MaybeUninit<Slot<K::Words, V>>> {
+    fn fresh(n: usize) -> Vec<MaybeUninit<Slot<K, V>>> {
         let mut slots = Vec::with_capacity(n);
         unsafe {
             slots.set_len(n);
@@ -157,23 +118,22 @@ impl<K: Key, V: Copy> PtrMap<K, V> {
     }
 
     #[inline(always)]
-    fn place(&self, w: &K::Words) -> (usize, u8) {
-        let h = K::hash(w);
+    fn place(&self, k: K) -> (usize, u8) {
+        let h = k.hash();
         let index = usize::try_from(h >> self.shift).expect("usize is 64 bits wide");
-        let tag = h.to_le_bytes()[0] | 0x80;
+        let tag = h.to_le_bytes()[4] | 0x80;
         (index, tag)
     }
 
     #[inline(always)]
     pub(crate) fn find(&self, k: K) -> Result<V, (usize, u8)> {
-        let w = k.words();
         let mask = self.tags.len() - 1;
-        let (mut i, tag) = self.place(&w);
+        let (mut i, tag) = self.place(k);
         loop {
             let t = unsafe { *self.tags.get_unchecked(i) };
             if t == tag {
                 let s = unsafe { self.slots.get_unchecked(i).assume_init_ref() };
-                if s.key == w {
+                if s.key == k {
                     return Ok(s.val);
                 }
             } else if t == VACANT {
@@ -191,10 +151,7 @@ impl<K: Key, V: Copy> PtrMap<K, V> {
     #[inline(always)]
     pub(crate) fn insert_at(&mut self, at: (usize, u8), k: K, v: V) {
         self.tags[at.0] = at.1;
-        self.slots[at.0].write(Slot {
-            key: k.words(),
-            val: v,
-        });
+        self.slots[at.0].write(Slot { key: k, val: v });
         self.len += 1;
         if self.len > self.limit {
             self.grow();
@@ -221,14 +178,13 @@ impl<K: Key, V: Copy> PtrMap<K, V> {
 
     #[inline]
     pub(crate) fn insert(&mut self, k: K, v: V) {
-        let w = k.words();
         let mask = self.tags.len() - 1;
-        let (mut i, tag) = self.place(&w);
+        let (mut i, tag) = self.place(k);
         loop {
             let t = self.tags[i];
             if t == tag {
                 let s = unsafe { self.slots[i].assume_init_mut() };
-                if s.key == w {
+                if s.key == k {
                     s.val = v;
                     return;
                 }
@@ -254,7 +210,7 @@ impl<K: Key, V: Copy> PtrMap<K, V> {
                 continue;
             }
             let s = unsafe { s.assume_init() };
-            let (mut i, tag) = self.place(&s.key);
+            let (mut i, tag) = self.place(s.key);
             while self.tags[i] != VACANT {
                 i = (i + 1) & mask;
             }
@@ -284,7 +240,6 @@ impl<K: Key, V: Copy> Reset for PtrMap<K, V> {
             len: 0,
             limit: grow_limit(n),
             floor: n,
-            _key: PhantomData,
         }
     }
 

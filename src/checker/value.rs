@@ -52,11 +52,6 @@ fn at_mut<T>(items: &mut [T], i: usize) -> &mut T {
     unsafe { items.get_unchecked_mut(i) }
 }
 
-#[inline(always)]
-pub(crate) fn pair(a: u32, b: u32) -> u64 {
-    (u64::from(a) << 32) | u64::from(b)
-}
-
 const APP_ACTIVE: u32 = 1 << 31;
 
 #[inline(always)]
@@ -158,11 +153,6 @@ pub enum ElimView {
 }
 
 impl Elim {
-    #[inline]
-    pub fn app(v: V) -> Self {
-        Elim::App(v)
-    }
-
     #[inline]
     pub fn proj(ty_name: NameId, idx: u16) -> Self {
         Elim::Proj(ty_name, idx)
@@ -376,16 +366,23 @@ pub enum Spine {
 
 pub(crate) struct Vals {
     nodes: Vec<VNode>,
-    table: PtrMap<(u64, u64, u64), V>,
-    apps: PtrMap<u64, u32>,
+    table: PtrMap<(u64, u64, u32), V>,
+    apps: PtrMap<(V, V), u32>,
     memoized: Vec<V>,
     envs: Vec<EnvNode>,
     env_slots: Vec<V>,
-    env_table: PtrMap<u64, E>,
+    env_table: PtrMap<(E, V), E>,
     frames: PtrMap<u64, E>,
     nils: PtrMap<LsubId, E>,
     ctxs: Vec<CtxNode>,
     lsubs: Vec<LevelSub>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AppEntry {
+    Inert(V),
+    Active(V),
+    Vacant(usize, u8),
 }
 
 impl Closure {
@@ -982,7 +979,7 @@ impl Vals {
             | (u64::from(node.loose) << 16)
             | (u64::from(node.a) << 32);
         let w1 = u64::from(node.b) | (u64::from(node.c) << 32);
-        let key = (w0, w1, u64::from(node.d));
+        let key = (w0, w1, node.d);
         match self.table.find(key) {
             Ok(v) => v,
             Err(slot) => {
@@ -1029,16 +1026,24 @@ impl Vals {
     }
 
     #[inline(always)]
-    pub(crate) fn find_inert_app(&self, f: V, a: V) -> Option<V> {
-        let v = self.apps.find(pair(f.0, a.0)).ok()?;
-        (v & APP_ACTIVE == 0).then_some(VId(v))
+    pub(crate) fn find_app(&self, f: V, a: V) -> AppEntry {
+        match self.apps.find((f, a)) {
+            Ok(v) if v & APP_ACTIVE == 0 => AppEntry::Inert(VId(v)),
+            Ok(v) => AppEntry::Active(VId(v & !APP_ACTIVE)),
+            Err((i, tag)) => AppEntry::Vacant(i, tag),
+        }
     }
 
     #[inline(always)]
     pub(crate) fn app(&mut self, f: V, a: V) -> V {
-        match self.apps.find(pair(f.0, a.0)) {
-            Ok(v) => VId(v & !APP_ACTIVE),
-            Err(slot) => self.app_new(slot, f, a),
+        self.app_at(f, a, self.find_app(f, a))
+    }
+
+    #[inline(always)]
+    pub(crate) fn app_at(&mut self, f: V, a: V, entry: AppEntry) -> V {
+        match entry {
+            AppEntry::Inert(v) | AppEntry::Active(v) => v,
+            AppEntry::Vacant(i, tag) => self.app_new((i, tag), f, a),
         }
     }
 
@@ -1060,7 +1065,7 @@ impl Vals {
         } else {
             0
         };
-        self.apps.insert_at(slot, pair(f.0, a.0), id.0 | active);
+        self.apps.insert_at(slot, (f, a), id.0 | active);
         id
     }
 
@@ -1159,7 +1164,7 @@ impl Vals {
 
     #[inline(always)]
     pub(crate) fn env_push(&mut self, parent: E, v: V) -> E {
-        match self.env_table.find(pair(parent.0, v.0)) {
+        match self.env_table.find((parent, v)) {
             Ok(e) => e,
             Err(slot) => self.env_new(slot, parent, v),
         }
@@ -1178,7 +1183,7 @@ impl Vals {
             tag: EnvTag::Cons,
             ..NIL_ENV_NODE
         });
-        self.env_table.insert_at(slot, pair(parent.0, v.0), id);
+        self.env_table.insert_at(slot, (parent, v), id);
         id
     }
 

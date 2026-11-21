@@ -4,7 +4,7 @@
 use crate::checker::cache::memo;
 use crate::checker::env::Declar;
 use crate::checker::tc::TypeChecker;
-use crate::checker::value::{Closure, E, Elim, ElimView, RigidHead, S, Spine, V, Value};
+use crate::checker::value::{AppEntry, Closure, E, ElimView, RigidHead, S, Spine, V, Value};
 use crate::outcome::{ensure, reject};
 use crate::term::expr::{Expr, SPINE, SpineArgs, StoredExpr};
 use crate::term::id::{ExprId, LevelId, LevelsId, NameId};
@@ -393,14 +393,14 @@ impl TypeChecker<'_, '_> {
 
     #[inline(always)]
     pub(crate) fn apply(&mut self, depth: u32, f: V, a: V) -> V {
-        match self.vals().find_inert_app(f, a) {
-            Some(v) => v,
-            None => self.apply_new(depth, f, a),
+        match self.vals().find_app(f, a) {
+            AppEntry::Inert(v) => v,
+            entry => self.apply_new(depth, f, a, entry),
         }
     }
 
     #[inline(never)]
-    fn apply_new(&mut self, depth: u32, f: V, a: V) -> V {
+    fn apply_new(&mut self, depth: u32, f: V, a: V, entry: AppEntry) -> V {
         match self.val(f) {
             Value::Lam { body: clo, .. } => {
                 let clo_env = clo.env;
@@ -408,18 +408,18 @@ impl TypeChecker<'_, '_> {
                 let env = self.env_extend(clo_env, a);
                 self.eval(depth, env, clo_body)
             }
-            Value::Rigid { head, spine } => {
+            Value::Rigid { head, .. } => {
                 let head_copy = head;
                 if self.nat_extension
                     && let RigidHead::Ctor(name, _) = head_copy
                     && Some(name) == self.ctx.export_file.name_cache.nat_succ
                 {
-                    let new_spine = self.spine_snoc_hc(spine, Elim::app(a));
+                    let new_spine = self.vals_mut().app_at(f, a, entry);
                     return self.try_fire_rigid(depth, head_copy, new_spine);
                 }
-                self.neutral_app(f, a)
+                self.vals_mut().app_at(f, a, entry)
             }
-            Value::Unfold { .. } => self.neutral_app(f, a),
+            Value::Unfold { .. } => self.vals_mut().app_at(f, a, entry),
             _ => reject!("apply: ill-typed application"),
         }
     }
