@@ -9,8 +9,7 @@ use crate::checker::value::{
 };
 use crate::outcome::{ensure, reject};
 use crate::term::expr::{Expr, SPINE, SpineArgs, StoredExpr};
-use crate::term::id::{ExprId, LevelId, LevelsId, NameId};
-use std::mem::MaybeUninit;
+use crate::term::id::{ExprId, LevelId, LevelsId, NameId, ZERO};
 
 mod environment;
 mod reduction;
@@ -69,79 +68,6 @@ impl TypeChecker<'_, '_> {
     }
 
     fn eval_no_cache(&mut self, depth: u32, env: E, e: ExprId, first: Expr) -> V {
-        if let Expr::App { fun, arg } = first {
-            if let Expr::App { fun: f2, arg: a2 } = self.ctx.ex(arg) {
-                let first_fun = fun;
-                let mut all_same = fun == f2;
-                let mut count = 2u32;
-                let mut cur = a2;
-                let leaf_expr = loop {
-                    match self.ctx.ex(cur) {
-                        Expr::App { fun: fn3, arg: an3 } => {
-                            count += 1;
-                            if all_same && fn3 != first_fun {
-                                all_same = false;
-                            }
-                            cur = an3;
-                        }
-                        _ => break cur,
-                    }
-                };
-                let mut result = self.eval(depth, env, leaf_expr);
-
-                if all_same {
-                    let f_val = self.eval(depth, env, first_fun);
-                    if self.vals().is_inert_rigid(f_val) {
-                        for _ in 0..count {
-                            result = self.neutral_app(f_val, result);
-                        }
-                        return result;
-                    }
-                    for _ in 0..count {
-                        result = self.apply(depth, f_val, result);
-                    }
-                    return result;
-                }
-
-                let mut funs = SpineArgs::new();
-                funs.push(fun);
-                funs.push(f2);
-                let mut cur2 = a2;
-                while let Expr::App { fun: fn3, arg: an3 } = self.ctx.ex(cur2) {
-                    funs.push(fn3);
-                    cur2 = an3;
-                }
-
-                let mut last_f_expr: Option<ExprId> = None;
-                let mut last_f_val: Option<V> = None;
-                while let Some(f_expr) = funs.pop() {
-                    let f_val = if Some(f_expr) == last_f_expr {
-                        last_f_val.unwrap()
-                    } else {
-                        let v = self.eval(depth, env, f_expr);
-                        last_f_expr = Some(f_expr);
-                        last_f_val = Some(v);
-                        v
-                    };
-                    if self.vals().is_inert_rigid(f_val) {
-                        result = self.neutral_app(f_val, result);
-                        continue;
-                    }
-                    result = self.apply(depth, f_val, result);
-                }
-                return result;
-            }
-            let mut buf = [MaybeUninit::uninit(); SPINE];
-            let spilled;
-            let (head, rev_args) = if let Some(peeled) = self.ctx.peel_apps(e, &mut buf) {
-                peeled
-            } else {
-                spilled = self.ctx.unfold_apps_rev(e);
-                (spilled.0, &spilled.1[..])
-            };
-            let f = self.eval(depth, env, head);
-            return self.eval_spine(depth, env, f, rev_args);
-        }
         match first {
             Expr::Var { dbj_idx } => self
                 .vals()
@@ -168,7 +94,7 @@ impl TypeChecker<'_, '_> {
                 };
                 self.eval_const(name, levels)
             }
-            Expr::App { .. } => unreachable!(),
+            Expr::App { fun, arg } => self.eval_app(depth, env, e, fun, arg),
             Expr::Lambda { binder_type, body } => {
                 let ce = self.key_env(env, e);
                 let loose = self.ctx.loose(body);
@@ -186,8 +112,7 @@ impl TypeChecker<'_, '_> {
                 let mut env = env;
                 let mut cursor = e;
                 while let Expr::Let { val, body, .. } = self.ctx.ex(cursor) {
-                    let vv = self.eval(depth, env, val);
-                    env = self.env_extend(env, vv);
+                    env = self.bind_argument(depth, env, body, env, val);
                     cursor = body;
                 }
                 self.eval(depth, env, cursor)
@@ -205,11 +130,77 @@ impl TypeChecker<'_, '_> {
         }
     }
 
+    fn eval_app(&mut self, depth: u32, env: E, e: ExprId, fun: ExprId, arg: ExprId) -> V {
+        let mut count = 1;
+        let mut same_function = true;
+        let mut leaf = arg;
+        while let Expr::App { fun: inner, arg } = self.ctx.ex(leaf) {
+            count += 1;
+            same_function &= inner == fun;
+            leaf = arg;
+        }
+        if same_function && count > 1 {
+            let value = self.eval(depth, env, leaf);
+            let f = self.eval(depth, env, fun);
+            return self.apply_repeated(depth, f, count, value);
+        }
+        if count > SPINE {
+            let mut functions = SpineArgs::new();
+            let mut cursor = e;
+            while let Expr::App { fun, arg } = self.ctx.ex(cursor) {
+                functions.push(fun);
+                cursor = arg;
+            }
+            let mut value = self.eval(depth, env, leaf);
+            for run in functions.chunk_by(|a, b| a == b).rev() {
+                let f = self.eval(depth, env, run[0]);
+                value = self.apply_repeated(depth, f, run.len(), value);
+            }
+            return value;
+        }
+        let (head, args) = self.ctx.peel_apps(e);
+        let f = self.eval(depth, env, head);
+        self.eval_spine(depth, env, f, &args)
+    }
+
+    fn apply_repeated(&mut self, depth: u32, f: V, count: usize, mut value: V) -> V {
+        if self.vals().is_inert_neutral(f) {
+            for _ in 0..count {
+                value = self.neutral_app(f, value);
+            }
+        } else {
+            for _ in 0..count {
+                value = self.apply(depth, f, value);
+            }
+        }
+        value
+    }
+
+    pub(super) fn bind_argument(
+        &mut self,
+        depth: u32,
+        body_env: E,
+        body: ExprId,
+        arg_env: E,
+        arg: ExprId,
+    ) -> E {
+        let mask = self.ctx.mask(body);
+        if mask == 0 {
+            return body_env;
+        }
+        let value = if mask & 1 == 0 {
+            self.placeholder()
+        } else {
+            self.eval(depth, arg_env, arg)
+        };
+        self.env_extend(body_env, value)
+    }
+
     pub(crate) fn placeholder(&mut self) -> V {
         if let Some(v) = self.tc_cache.placeholder {
             return v;
         }
-        let v = self.mk_sort_hc(self.ctx.zero());
+        let v = self.mk_sort_hc(ZERO);
         self.tc_cache.placeholder = Some(v);
         v
     }
@@ -217,29 +208,46 @@ impl TypeChecker<'_, '_> {
     #[inline(always)]
     fn eval_spine(&mut self, depth: u32, env: E, mut f: V, rev_args: &[ExprId]) -> V {
         if let Value::Rigid {
-            head: RigidHead::Recursor(..) | RigidHead::QuotConst(..),
+            head: RigidHead::Recursor(name, levels),
             spine,
         } = self.val(f)
             && self.vals().is_head(spine)
+            && let Some(rec) = self.env.get_recursor(name)
         {
             let mut args = smallvec::SmallVec::<[V; 16]>::with_capacity(rev_args.len());
             for &a in rev_args.iter().rev() {
                 args.push(self.eval(depth, env, a));
             }
-            if let Some(r) = self.fire_saturated(depth, f, &args) {
+            if let Some(&major) = args.get(rec.major_idx())
+                && matches!(
+                    self.val(major),
+                    Value::Rigid {
+                        head: RigidHead::Ctor(..),
+                        ..
+                    } | Value::NatLit { .. }
+                        | Value::StrLit { .. }
+                )
+                && let Some(r) = self.fire_recursor(depth, rec, levels, &args, major)
+            {
                 return r;
             }
             return self.apply_many(depth, f, &args);
         }
         let mut i = rev_args.len();
         while i > 0 {
+            if self.vals().is_inert_neutral(f) {
+                for &arg in rev_args[..i].iter().rev() {
+                    let a = self.eval(depth, env, arg);
+                    f = self.neutral_app(f, a);
+                }
+                return f;
+            }
             if let Value::Lam { body: clo, .. } = self.val(f) {
                 let mut benv = clo.env;
                 let mut body = clo.body;
                 loop {
                     i -= 1;
-                    let a = self.eval(depth, env, rev_args[i]);
-                    benv = self.env_extend(benv, a);
+                    benv = self.bind_argument(depth, benv, body, env, rev_args[i]);
                     match self.ctx.ex(body) {
                         Expr::Lambda { body: inner, .. } if i > 0 => body = inner,
                         _ => break,
@@ -253,50 +261,6 @@ impl TypeChecker<'_, '_> {
             }
         }
         f
-    }
-
-    fn fire_saturated(&mut self, depth: u32, f: V, args: &[V]) -> Option<V> {
-        let Value::Rigid { head, spine } = self.val(f) else {
-            return None;
-        };
-        if !self.vals().is_head(spine) {
-            return None;
-        }
-        match head {
-            RigidHead::Recursor(name, levels) => {
-                let env = self.env;
-                let rec = env.get_recursor(name)?;
-                let major = *args.get(rec.major_idx())?;
-                match self.val(major) {
-                    Value::Rigid {
-                        head: RigidHead::Ctor(..),
-                        ..
-                    }
-                    | Value::NatLit { .. }
-                    | Value::StrLit { .. } => self.fire_recursor(depth, rec, levels, args, major),
-                    _ => None,
-                }
-            }
-            RigidHead::QuotConst(name, _) => {
-                let cache = self.ctx.export_file.name_cache;
-                let major_idx = if Some(name) == cache.quot_lift {
-                    5
-                } else if Some(name) == cache.quot_ind {
-                    4
-                } else {
-                    return None;
-                };
-                let major = *args.get(major_idx)?;
-                match self.val(major) {
-                    Value::Rigid {
-                        head: RigidHead::QuotConst(..),
-                        ..
-                    } => self.fire_quot(depth, name, args, major),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
     }
 
     fn const_kind(&mut self, name: NameId) -> ConstKind {
@@ -428,6 +392,12 @@ impl TypeChecker<'_, '_> {
         let mut i = 0usize;
         while i < args.len() {
             let Value::Lam { body: clo, .. } = self.val(f) else {
+                if self.vals().is_inert_neutral(f) {
+                    for &arg in &args[i..] {
+                        f = self.neutral_app(f, arg);
+                    }
+                    return f;
+                }
                 f = self.apply(depth, f, args[i]);
                 i += 1;
                 continue;

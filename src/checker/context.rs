@@ -9,7 +9,7 @@ use crate::checker::tc::TypeChecker;
 use crate::config::Config;
 use crate::term::expr::{Expr, ExprNode, StoredExpr};
 use crate::term::hash::{FxHashMap, FxHashSet, GOLDEN};
-use crate::term::id::{ANON, BigId, ExprId, LOCAL, LevelId, LevelsId, NameId, StrId, ZERO};
+use crate::term::id::{ANON, BigId, ExprId, LOCAL, LevelId, LevelsId, NameId, StrId};
 use crate::term::intern::{NameCache, Terms};
 use crate::term::level::Level;
 use crate::term::name::{Name, NameDisplay, NameSource, NatRed};
@@ -444,8 +444,8 @@ impl<'t> TcCtx<'t> {
         self.str(n, s2)
     }
 
-    pub fn zero(&self) -> LevelId {
-        ZERO
+    pub fn zero(&mut self) -> LevelId {
+        self.alloc_level(Level::Zero)
     }
 
     pub fn num(&mut self, pfx: NameId, sfx: u64) -> NameId {

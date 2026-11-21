@@ -5,9 +5,8 @@ use crate::checker::env::Declar;
 use crate::checker::tc::{InferFlag, TypeChecker};
 use crate::checker::value::{C, Closure, E, EMPTY_CTX, EMPTY_ENV, RigidHead, V, Vals, Value};
 use crate::outcome::{ensure, reject};
-use crate::term::expr::{Expr, StoredExpr, SPINE};
+use crate::term::expr::{Expr, StoredExpr};
 use crate::term::id::{ExprId, LevelId, LevelsId, NameId};
-use std::mem::MaybeUninit;
 
 use Expr::{App, Const, Lambda, Let, NatLit, Pi, Proj, Sort, StringLit, Var};
 use InferFlag::{Check, InferOnly};
@@ -237,15 +236,9 @@ impl TypeChecker<'_, '_> {
         r
     }
 
+    #[inline(never)]
     fn infer_app_v(&mut self, flag: InferFlag, depth: u32, env: E, ctx: C, e: ExprId) -> V {
-        let mut buf = [MaybeUninit::uninit(); SPINE];
-        let spilled;
-        let (head, rev_args) = if let Some(peeled) = self.ctx.peel_apps(e, &mut buf) {
-            peeled
-        } else {
-            spilled = self.ctx.unfold_apps_rev(e);
-            (spilled.0, &spilled.1[..])
-        };
+        let (head, rev_args) = self.ctx.peel_apps(e);
         let mut fty = self.infer_value(flag, depth, env, ctx, head);
         let mut telescope: Option<(E, ExprId)> = None;
         for &arg in rev_args.iter().rev() {
@@ -260,12 +253,7 @@ impl TypeChecker<'_, '_> {
                         "app arg def_eq failed"
                     );
                 }
-                let av = if self.ctx.ignores_binder(body) {
-                    self.placeholder()
-                } else {
-                    self.eval(depth, env, arg)
-                };
-                telescope = Some((self.env_extend(tenv, av), body));
+                telescope = Some((self.bind_argument(depth, tenv, body, env, arg), body));
                 continue;
             }
             if let Some((tenv, t)) = telescope.take() {
@@ -289,15 +277,9 @@ impl TypeChecker<'_, '_> {
                     let av = self.eval(depth, env, arg);
                     fty = self.apply_closure(depth, body, av, Some(domain));
                 }
-            } else if body.loose == 0 {
-                telescope = Some((body.env, body.body));
             } else {
-                let av = if self.ctx.ignores_binder(body.body) {
-                    self.placeholder()
-                } else {
-                    self.eval(depth, env, arg)
-                };
-                telescope = Some((self.env_extend(body.env, av), body.body));
+                let next_env = self.bind_argument(depth, body.env, body.body, env, arg);
+                telescope = Some((next_env, body.body));
             }
         }
         if let Some((tenv, t)) = telescope {

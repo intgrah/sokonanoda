@@ -602,11 +602,17 @@ impl Vals {
     }
 
     #[inline(always)]
-    pub(crate) fn is_inert_rigid(&self, v: V) -> bool {
+    pub(crate) fn is_inert_neutral(&self, v: V) -> bool {
         let n = self.node(v);
         matches!(
             n.kind,
-            VT::BVar | VT::Axiom | VT::Ctor | VT::Recursor | VT::QuotConst | VT::Inductive
+            VT::BVar
+                | VT::Axiom
+                | VT::Ctor
+                | VT::Recursor
+                | VT::QuotConst
+                | VT::Inductive
+                | VT::Unfold
         ) && n.flags & HEAD_ACTIVE == 0
     }
 

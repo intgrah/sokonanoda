@@ -10,12 +10,9 @@ use Expr::{App, Const, Lambda, Let, NatLit, Pi, Proj, Sort, StringLit, Var};
 use num_bigint::BigUint;
 use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
-use std::mem::MaybeUninit;
-use std::slice;
 
 pub(crate) const SPINE: usize = 16;
 pub(crate) type SpineArgs = smallvec::SmallVec<[ExprId; SPINE]>;
-pub(crate) type SpineBuf = [MaybeUninit<ExprId>; SPINE];
 
 /// Binder names and plicity are presentation metadata and are deliberately omitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -530,32 +527,17 @@ impl TcCtx<'_> {
         }
     }
 
-    pub(crate) fn unfold_apps_rev(&self, mut e: ExprId) -> (ExprId, SpineArgs) {
+    pub(crate) fn peel_apps(&self, mut e: ExprId) -> (ExprId, SpineArgs) {
+        let stop_at_closed = self.mask(e) != 0;
         let mut args = SpineArgs::new();
         while let App { fun, arg } = self.ex(e) {
             args.push(arg);
             e = fun;
+            if stop_at_closed && self.mask(e) == 0 {
+                break;
+            }
         }
         (e, args)
-    }
-
-    #[inline(always)]
-    pub(crate) fn peel_apps<'b>(
-        &self,
-        mut e: ExprId,
-        buf: &'b mut SpineBuf,
-    ) -> Option<(ExprId, &'b [ExprId])> {
-        let mut n = 0;
-        while let App { fun, arg } = self.ex(e) {
-            if n == SPINE {
-                return None;
-            }
-            buf[n].write(arg);
-            n += 1;
-            e = fun;
-        }
-        let args = unsafe { slice::from_raw_parts(buf.as_ptr().cast::<ExprId>(), n) };
-        Some((e, args))
     }
 
     pub(crate) fn find_const<F>(&self, e: ExprId, pred: F) -> bool
