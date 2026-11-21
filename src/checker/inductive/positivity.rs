@@ -7,7 +7,8 @@ use crate::checker::context::TcCtx;
 use crate::checker::tc::TypeChecker;
 use crate::checker::value::{Closure, EMPTY_ENV, ElimView, RigidHead, S, V, Value};
 use crate::outcome::{ensure, reject};
-use crate::term::expr::Expr::{App, Const, Var};
+use crate::term::expr::Expr::{App, Const, Pi, Var};
+use crate::term::hash::FxHashSet;
 use crate::term::id::{ExprId, LevelsId, NameId};
 
 impl<'x, 't: 'x> TypeChecker<'x, 't> {
@@ -237,14 +238,32 @@ pub(super) fn name_is_ind_occ(ctx: &TcCtx<'_>, n: NameId, haystack: &[ExprId]) -
         _ => panic!(),
     })
 }
-pub(super) fn check_uniform_inductive_occurrences(
+pub(super) fn check_constructor_syntax(
     ctx: &TcCtx<'_>,
-    e: ExprId,
+    ty: ExprId,
+    parent: NameId,
     ind_names: &[NameId],
     expected_levels: LevelsId,
     num_params: u16,
 ) {
-    check_uniform_inductive_occurrences_at(ctx, e, ind_names, expected_levels, num_params, 0);
+    let mut result = ty;
+    while let Pi { body, .. } = ctx.ex(result) {
+        result = body;
+    }
+    ensure!(
+        matches!(ctx.ex(ctx.unfold_apps_fun(result)), Const { name, .. } if name == parent),
+        "constructor must explicitly return its inductive type"
+    );
+    let mut seen = crate::term::hash::new_fx_hash_set();
+    check_uniform_inductive_occurrences_at(
+        ctx,
+        ty,
+        ind_names,
+        expected_levels,
+        num_params,
+        0,
+        &mut seen,
+    );
 }
 fn check_uniform_inductive_occurrences_at(
     ctx: &TcCtx<'_>,
@@ -253,7 +272,11 @@ fn check_uniform_inductive_occurrences_at(
     expected_levels: LevelsId,
     num_params: u16,
     offset: u16,
+    seen: &mut FxHashSet<(ExprId, u16)>,
 ) {
+    if !seen.insert((e, offset)) {
+        return;
+    }
     let mut head = e;
     let mut args_rev = Vec::new();
     while let App { fun, arg } = ctx.ex(head) {
@@ -290,6 +313,7 @@ fn check_uniform_inductive_occurrences_at(
             offset
                 .checked_add(binders)
                 .expect("binder depth exceeds u16"),
+            seen,
         );
     });
 }

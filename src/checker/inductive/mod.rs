@@ -20,7 +20,7 @@ mod spec;
 #[cfg(test)]
 mod tests;
 
-use positivity::check_uniform_inductive_occurrences;
+use positivity::check_constructor_syntax;
 
 impl ExportFile {
     pub(crate) fn check_inductive_declar<'t>(
@@ -48,9 +48,10 @@ impl ExportFile {
 
             for header in &unmodified_tys_ctors {
                 for ctor in &header.ctors {
-                    check_uniform_inductive_occurrences(
+                    check_constructor_syntax(
                         ctx,
                         ctor.ty,
+                        header.name,
                         &ind.all_ind_names,
                         ind.info.uparams,
                         ind.num_params,
