@@ -374,16 +374,16 @@ impl TypeChecker<'_, '_> {
         }
     }
 
-    pub(crate) fn check_declar_info_v(&mut self, d: &Declar) {
+    fn check_uparams(&self, d: &Declar) {
         let info = d.info();
         ensure!(
             self.ctx.no_dupes_all_params(info.uparams),
             "duplicate universe parameters in declaration"
         );
-        let empty_env = EMPTY_ENV;
-        let empty_ctx = EMPTY_CTX;
-        let ty_ty = self.infer_value(Check, 0, empty_env, empty_ctx, info.ty);
-        let sort = self.ensure_sort_v(0, ty_ty);
+    }
+
+    fn check_declared_sort(&mut self, d: &Declar, depth: u32, env: E, ctx: C, ty: ExprId) {
+        let sort = self.infer_sort_of_v(Check, depth, env, ctx, ty);
         if let Declar::Theorem { .. } = d {
             ensure!(
                 self.ctx.is_always_zero(sort),
@@ -392,12 +392,38 @@ impl TypeChecker<'_, '_> {
         }
     }
 
+    pub(crate) fn check_declar_info_v(&mut self, d: &Declar) {
+        self.check_uparams(d);
+        self.check_declared_sort(d, 0, EMPTY_ENV, EMPTY_CTX, d.info().ty);
+    }
+
     pub(crate) fn check_def_like_v(&mut self, d: &Declar, val: ExprId) {
-        self.check_declar_info_v(d);
-        let empty_env = EMPTY_ENV;
-        let empty_ctx = EMPTY_CTX;
-        let val_ty = self.infer_value(Check, 0, empty_env, empty_ctx, val);
-        let declared = self.eval(0, empty_env, d.info().ty);
-        ensure!(self.def_eq_at(0, val_ty, declared), "def_eq failed");
+        self.check_uparams(d);
+        let (mut val, mut ty) = (val, d.info().ty);
+        let (mut depth, mut env, mut ctx) = (0, EMPTY_ENV, EMPTY_CTX);
+        while let (
+            Lambda { binder_type, body },
+            Pi {
+                binder_type: domain,
+                body: codomain,
+            },
+        ) = (self.ctx.ex(val), self.ctx.ex(ty))
+        {
+            if binder_type != domain {
+                break;
+            }
+            self.infer_sort_of_v(Check, depth, env, ctx, domain);
+            let dom = self.eval(depth, env, domain);
+            let fresh = self.mk_bvar_hc(depth, dom);
+            env = self.env_extend(env, fresh);
+            ctx = self.ctx_extend(ctx, dom);
+            depth += 1;
+            val = body;
+            ty = codomain;
+        }
+        self.check_declared_sort(d, depth, env, ctx, ty);
+        let val_ty = self.infer_value(Check, depth, env, ctx, val);
+        let declared = self.eval(depth, env, ty);
+        ensure!(self.def_eq_at(depth, val_ty, declared), "def_eq failed");
     }
 }
