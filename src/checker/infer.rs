@@ -25,32 +25,13 @@ pub(crate) struct CachedType {
     pub(crate) checked_under: CheckScope,
 }
 
-fn atomic_type(vals: &Vals, v: V) -> bool {
+fn atomic_closed_type(vals: &Vals, v: V) -> bool {
     match vals.val(v) {
         Value::Sort { .. } | Value::NatLit { .. } | Value::StrLit { .. } => true,
-        Value::Rigid { spine, .. } => vals.is_head(spine),
+        Value::Rigid { head, spine } => !matches!(head, RigidHead::BVar(..)) && vals.is_head(spine),
+        Value::Unfold { spine, .. } => vals.is_head(spine),
         _ => false,
     }
-}
-
-fn has_deep_bvar_prefix(vals: &Vals, mut env: E) -> bool {
-    for _ in 0..64 {
-        match vals.env_cons(env) {
-            Some((v, parent))
-                if matches!(
-                    vals.val(v),
-                    Value::Rigid {
-                        head: RigidHead::BVar(..),
-                        ..
-                    }
-                ) =>
-            {
-                env = parent;
-            }
-            _ => return false,
-        }
-    }
-    true
 }
 
 impl TypeChecker<'_, '_> {
@@ -78,10 +59,6 @@ impl TypeChecker<'_, '_> {
     ) -> LevelId {
         let t = self.infer_value(flag, depth, env, ctx, e);
         self.ensure_sort_v(depth, t)
-    }
-
-    pub(crate) fn arg_value(&mut self, depth: u32, env: E, a: ExprId) -> V {
-        self.eval(depth, env, a)
     }
 
     fn lit_inductive_type(&mut self, n: Option<NameId>) -> V {
@@ -162,7 +139,8 @@ impl TypeChecker<'_, '_> {
             App { .. } | Lambda { .. } | Pi { .. } | Let { .. } | Proj { .. } => {}
         }
 
-        let key = (self.prune_env(env, node.mask), e);
+        let (key_env, env) = self.cache_env(env, node.mask);
+        let key = (key_env, e);
         let scope = self.uparam_scope();
         if let Some(cached) = self.tc_cache.type_cache.get(&key)
             && (flag == InferOnly || cached.checked_under == scope)
@@ -178,32 +156,27 @@ impl TypeChecker<'_, '_> {
             }
             _ => None,
         };
-        let known = reusable.is_some_and(|u| self.ctx.checked_closed.contains(&(e, u)));
+        let known = reusable.is_some_and(|u| *self.ctx.checked_closed_slot(e) == (e, u));
         let requested = flag;
         let flag = if known { InferOnly } else { flag };
 
         let r = match node.expr {
             App { .. } => self.infer_app_v(flag, depth, env, ctx, e),
             Lambda { binder_type, body } => {
-                let dom = self.arg_value(depth, env, binder_type);
-                let mut body_ty = None;
-                if flag == Check {
+                let dom = self.eval(depth, env, binder_type);
+                let body_ty = if flag == Check {
                     self.infer_sort_of_v(flag, depth, env, ctx, binder_type);
                     let fresh = self.mk_bvar_hc(depth, dom);
                     let env2 = self.env_extend(env, fresh);
                     let ctx2 = self.ctx_extend(ctx, dom);
-                    body_ty = Some(self.infer_value(flag, depth + 1, env2, ctx2, body));
-                }
-                let binder_loose = self.ctx.loose(binder_type);
-                let reuse = body_ty.is_some_and(|bt| {
-                    bt == dom
-                        && binder_loose == 0
-                        && atomic_type(self.vals(), bt)
-                        && self.vals_mut().is_closed(bt)
-                        && has_deep_bvar_prefix(self.vals(), env)
-                });
-                let clo = if reuse {
-                    Closure::mk_eval(EMPTY_ENV, binder_type, binder_loose)
+                    Some(self.infer_value(flag, depth + 1, env2, ctx2, body))
+                } else {
+                    None
+                };
+                let clo = if let Some(ty) = body_ty.filter(|&t| atomic_closed_type(self.vals(), t))
+                {
+                    let codomain = self.quote(0, ty);
+                    Closure::mk_eval(EMPTY_ENV, codomain, 0)
                 } else {
                     let body_loose = self.ctx.loose(body);
                     Closure::mk_infer(self.key_env(env, e), ctx, body, body_loose)
@@ -212,7 +185,7 @@ impl TypeChecker<'_, '_> {
             }
             Pi { binder_type, body } => {
                 let l1 = self.infer_sort_of_v(flag, depth, env, ctx, binder_type);
-                let dom = self.arg_value(depth, env, binder_type);
+                let dom = self.eval(depth, env, binder_type);
                 let fresh = self.mk_bvar_hc(depth, dom);
                 let env2 = self.env_extend(env, fresh);
                 let ctx2 = self.ctx_extend(ctx, dom);
@@ -227,13 +200,13 @@ impl TypeChecker<'_, '_> {
                 body,
                 ..
             } => {
-                let dom = self.arg_value(depth, env, binder_type);
+                let dom = self.eval(depth, env, binder_type);
                 if flag == Check {
                     self.infer_sort_of_v(flag, depth, env, ctx, binder_type);
                     let val_ty = self.infer_value(flag, depth, env, ctx, val);
                     ensure!(self.conv_types_at(depth, dom, val_ty), "let def_eq failed");
                 }
-                let slot = self.arg_value(depth, env, val);
+                let slot = self.eval(depth, env, val);
                 let env2 = self.env_extend(env, slot);
                 let ctx2 = self.ctx_extend(ctx, dom);
                 self.infer_value(flag, depth, env2, ctx2, body)
@@ -247,7 +220,7 @@ impl TypeChecker<'_, '_> {
         };
 
         if let (Some(u), false) = (reusable, known) {
-            self.ctx.checked_closed.insert((e, u));
+            *self.ctx.checked_closed_slot(e) = (e, u);
         }
         let checked_under = if requested == Check {
             scope
@@ -382,7 +355,7 @@ impl TypeChecker<'_, '_> {
             "projection structure type is not fully applied"
         );
 
-        let struct_v = self.arg_value(depth, env, structure);
+        let struct_v = self.eval(depth, env, structure);
         let mut cur = self.const_head_type(ctor_name, ind_levels);
         for p in params.iter().take(num_params).copied() {
             match self.force_all_val(depth, cur) {

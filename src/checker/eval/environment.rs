@@ -72,6 +72,21 @@ impl TypeChecker<'_, '_> {
     }
 
     #[inline(always)]
+    pub(crate) fn cache_env(&mut self, env: E, mask: u64) -> (u32, E) {
+        if mask < FAR
+            && mask.is_power_of_two()
+            && self.vals().env_lsub(env).is_none()
+            && let Some(v) = self
+                .vals()
+                .env_lookup(env, u16::try_from(mask.trailing_zeros()).unwrap())
+        {
+            return (v.raw() | (1 << 31), env);
+        }
+        let pruned = self.prune_env(env, mask);
+        (pruned.raw(), pruned)
+    }
+
+    #[inline(always)]
     pub(crate) fn prune_env(&mut self, e: E, mask: u64) -> E {
         if mask == 0 {
             let lsub = self.vals().env_lsub(e);

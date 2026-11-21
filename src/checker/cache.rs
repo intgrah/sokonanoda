@@ -121,8 +121,8 @@ caches! {
         #[keep(vec![0; WHNF_ADMIT_LEN].into_boxed_slice().try_into().expect("admit table size"))]
         whnf_admit: Box<[u8; WHNF_ADMIT_LEN]>,
         #[cap(SESSION)] global_value_cache: PtrMap<(V, u32), Result<(u128, bool), u8>>,
-        #[cap(SESSION)] open_eval_cache: PtrMap<(E, ExprId), V>,
-        #[cap(SESSION)] type_cache: PtrMap<(E, ExprId), CachedType>,
+        #[cap(SESSION)] open_eval_cache: PtrMap<(u32, ExprId), V>,
+        #[cap(SESSION)] type_cache: PtrMap<(u32, ExprId), CachedType>,
         #[cap(SESSION)] quote_cache: PtrMap<(V, u32), ExprId>,
         #[session_cap(SMALL)] level_subs: PtrMap<(LevelsId, LevelsId), LsubId>,
         #[session_cap(0)] prune_dm: Box<[(u64, E, E); PRUNE_DM_LEN]>,

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::cache::{ExprCache, Reset, SESSION, SMALL, TcCache};
-use super::ptrmap::{PtrMap, PtrSet};
+use super::ptrmap::PtrMap;
 use crate::checker::env::{DeclarMap, Env, EnvLimit};
 use crate::checker::relevance::{Sig, SigTemplate};
 use crate::checker::tc::TypeChecker;
@@ -195,7 +195,7 @@ pub struct TcCtx<'t> {
     pub(crate) sig_computing: FxHashSet<NameId>,
     pub(crate) subst_level_cache: PtrMap<(LevelId, LevelsId, LevelsId), LevelId>,
     pub(crate) leq_cache: PtrMap<(LevelId, LevelId), bool>,
-    pub(crate) checked_closed: PtrSet<(ExprId, LevelsId)>,
+    checked_closed: Box<[(ExprId, LevelsId)]>,
     leaf_checked: Box<[(u32, u32)]>,
     leaf_stamp: u32,
     pub(crate) subst_levels_cache: PtrMap<(LevelsId, LevelsId, LevelsId), LevelsId>,
@@ -233,7 +233,17 @@ impl<'t> TcCtx<'t> {
             sig_computing: FxHashSet::with_capacity_and_hasher(SMALL, FxBuildHasher),
             subst_level_cache: Reset::with_cap(SMALL),
             leq_cache: Reset::with_cap(SMALL),
-            checked_closed: Reset::with_cap(SMALL),
+            checked_closed: vec![
+                (ExprId::new(0, true), LevelsId::new(0, false));
+                export_file
+                    .terms
+                    .exprs
+                    .items
+                    .len()
+                    .min(1 << 19)
+                    .next_power_of_two()
+            ]
+            .into_boxed_slice(),
             leaf_checked: vec![(0, 0); LEAF_SLOTS].into_boxed_slice(),
             leaf_stamp: 1,
             subst_levels_cache: Reset::with_cap(SMALL),
@@ -316,6 +326,13 @@ impl<'t> TcCtx<'t> {
             self.leaf_checked.fill((0, 0));
             self.leaf_stamp = 1;
         }
+    }
+
+    #[inline]
+    pub(crate) fn checked_closed_slot(&mut self, e: ExprId) -> &mut (ExprId, LevelsId) {
+        debug_assert!(!e.is_local());
+        let slot = e.index() & (self.checked_closed.len() - 1);
+        &mut self.checked_closed[slot]
     }
 
     #[inline]

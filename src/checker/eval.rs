@@ -4,7 +4,9 @@
 use crate::checker::cache::memo;
 use crate::checker::env::Declar;
 use crate::checker::tc::TypeChecker;
-use crate::checker::value::{AppEntry, Closure, E, ElimView, RigidHead, S, Spine, V, Value};
+use crate::checker::value::{
+    AppEntry, Closure, E, EMPTY_ENV, ElimView, RigidHead, S, Spine, V, Value,
+};
 use crate::outcome::{ensure, reject};
 use crate::term::expr::{Expr, SPINE, SpineArgs, StoredExpr};
 use crate::term::id::{ExprId, LevelId, LevelsId, NameId};
@@ -39,34 +41,31 @@ impl TypeChecker<'_, '_> {
 
     fn eval_node(&mut self, depth: u32, env: E, e: ExprId, node: StoredExpr) -> V {
         if node.mask == 0 {
-            let Some(ls) = self.vals().env_lsub(env) else {
-                return memo!(
+            return match self.vals().env_lsub(env) {
+                None => memo!(
                     self.tc_cache.closed_eval_cache,
                     e,
-                    self.eval_no_cache(depth, env, e, node.expr)
-                );
+                    self.eval_no_cache(depth, EMPTY_ENV, e, node.expr)
+                ),
+                Some(ls) => memo!(self.tc_cache.closed_lsub_eval_cache, (e, ls), {
+                    let base = self.lsub_base(Some(ls));
+                    self.eval_no_cache(depth, base, e, node.expr)
+                }),
             };
-            return memo!(self.tc_cache.closed_lsub_eval_cache, (e, ls), {
-                let base = self.lsub_base(Some(ls));
-                self.eval_no_cache(depth, base, e, node.expr)
-            });
         }
-        if matches!(
-            node.expr,
-            Expr::App { .. }
-                | Expr::Proj { .. }
-                | Expr::Let { .. }
-                | Expr::Pi { .. }
-                | Expr::Lambda { .. }
-        ) {
-            let te = self.prune_env(env, node.mask);
-            return memo!(
-                self.tc_cache.open_eval_cache,
-                (te, e),
-                self.eval_no_cache(depth, te, e, node.expr)
+        if let Expr::Lambda { binder_type, body } = node.expr {
+            let ce = self.prune_env(env, node.mask);
+            return self.mk_lam_hc(
+                binder_type,
+                Closure::mk_eval(ce, body, self.ctx.loose(body)),
             );
         }
-        self.eval_no_cache(depth, env, e, node.expr)
+        let (key, env) = self.cache_env(env, node.mask);
+        memo!(
+            self.tc_cache.open_eval_cache,
+            (key, e),
+            self.eval_no_cache(depth, env, e, node.expr)
+        )
     }
 
     fn eval_no_cache(&mut self, depth: u32, env: E, e: ExprId, first: Expr) -> V {
