@@ -22,7 +22,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         let mut cur = self.value_of(ind_ty);
         let mut indices = Vec::new();
         let mut i = 0;
-        while let Some(Value::Pi { domain, body, .. }) = self.force_pi(depth, cur) {
+        while let Value::Pi { domain, body } = self.force_all_val(depth, cur) {
             if i < st.local_params.len() {
                 let stored = st.local_params[i];
                 let expected = self.eval(depth, env, stored);
@@ -59,7 +59,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         let mut cur = self.value_of(ty);
         let mut indices = Vec::new();
         let mut i = 0;
-        while let Some(Value::Pi { domain, body, .. }) = self.force_pi(depth, cur) {
+        while let Value::Pi { domain, body } = self.force_all_val(depth, cur) {
             if i >= st.local_params.len() {
                 let binder_type = self.quote(depth, domain);
                 indices.push(binder_type);

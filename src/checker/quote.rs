@@ -75,41 +75,6 @@ impl TypeChecker<'_, '_> {
         }
     }
 
-    pub(crate) fn quote_weak(&mut self, depth: u32, v: V) -> ExprId {
-        match self.val(v) {
-            Value::Rigid { head, spine, .. } => {
-                let head = self.quote_rigid_head(depth, head);
-                self.quote_spine_weak(depth, head, spine)
-            }
-            Value::Unfold { head, spine, .. } => {
-                let h = self.ctx.mk_const(head.name, head.levels);
-                self.quote_spine_weak(depth, h, spine)
-            }
-            _ => self.quote(depth, v),
-        }
-    }
-
-    fn quote_spine_weak(&mut self, depth: u32, head: ExprId, s: S) -> ExprId {
-        match self.vals().spine(s) {
-            Spine::Empty => head,
-            Spine::Snoc { prev, elim, .. } => {
-                let prefix = self.quote_spine_weak(depth, head, prev);
-                match elim.view() {
-                    ElimView::App(a) => {
-                        let a = self.quote_weak(depth, a);
-                        self.ctx.mk_app(prefix, a)
-                    }
-                    ElimView::Proj { ty_name, idx } => self.ctx.mk_proj(ty_name, idx, prefix),
-                }
-            }
-        }
-    }
-
-    pub(crate) fn force_pi(&mut self, depth: u32, cur: V) -> Option<Value> {
-        let f = self.force_all_val(depth, cur);
-        matches!(f, Value::Pi { .. }).then_some(f)
-    }
-
     pub(crate) fn value_of(&mut self, e: ExprId) -> V {
         let depth = 0u32;
         let env = EMPTY_ENV;

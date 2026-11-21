@@ -156,7 +156,6 @@ impl ExportFile {
             let recursors = ctx.with_tc_and_env_ext(&ctor_extension, env_limit, cache, |tc| {
                 tc.mk_elim_level(&mut st);
                 st.init_k_target(&tc.ctx);
-                tc.mk_majors(&mut st);
                 tc.mk_motives(&mut st);
                 tc.mk_minors(&mut st);
                 tc.mk_recursors(&st)
@@ -229,9 +228,8 @@ pub(crate) struct InductiveCheckState {
     rec_uparams: Option<LevelsId>,
     elim_level: Option<LevelId>,
     k_target: Option<bool>,
-    majors: Vec<ExprId>,
     motives: Vec<ExprId>,
-    minors: Vec<Vec<ExprId>>,
+    minors: Vec<ExprId>,
 }
 
 impl InductiveCheckState {
@@ -322,7 +320,6 @@ impl InductiveCheckState {
             rec_uparams: None,
             elim_level: None,
             k_target: None,
-            majors: Vec::new(),
             motives: Vec::new(),
             minors: Vec::new(),
         }
@@ -339,12 +336,16 @@ impl InductiveCheckState {
         u16::try_from(self.motives.len()).expect("motive count exceeds u16")
     }
 
-    fn minor_base(&self) -> u16 {
-        self.num_params() + self.num_motives()
+    fn minor_base(&self) -> u32 {
+        u32::from(self.num_params()) + u32::from(self.num_motives())
     }
 
-    fn flat_minors(&self) -> Vec<ExprId> {
-        self.minors.iter().flat_map(|v| v.iter().copied()).collect()
+    fn num_minors(&self) -> u16 {
+        u16::try_from(self.minors.len()).expect("minor count exceeds u16")
+    }
+
+    fn recursor_prefix_len(&self) -> u32 {
+        self.minor_base() + u32::from(self.num_minors())
     }
 }
 
@@ -419,16 +420,6 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         telescope
     }
 
-    fn param_var(&mut self, st: &InductiveCheckState, offset: u16, i: u16) -> ExprId {
-        self.ctx.mk_var(offset + st.num_params() - 1 - i)
-    }
-
-    fn param_vars(&mut self, st: &InductiveCheckState, offset: u16) -> Vec<ExprId> {
-        (0..st.num_params())
-            .map(|i| self.param_var(st, offset, i))
-            .collect()
-    }
-
     fn mk_pis_dep(&mut self, binders: &[ExprId], gap: u16, mut body: ExprId) -> ExprId {
         for (i, ty) in binders.iter().copied().enumerate().rev() {
             let ty = self
@@ -449,12 +440,9 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         body
     }
 
-    fn mk_lambdas_dep(&mut self, binders: &[ExprId], gap: u16, mut body: ExprId) -> ExprId {
-        for (i, ty) in binders.iter().copied().enumerate().rev() {
-            let ty = self
-                .ctx
-                .lift(ty, u16::try_from(i).expect("telescope exceeds u16"), gap);
-            body = self.ctx.mk_lambda(ty, body);
+    fn mk_lambdas_dep(&mut self, binders: &[ExprId], mut body: ExprId) -> ExprId {
+        for &domain in binders.iter().rev() {
+            body = self.ctx.mk_lambda(domain, body);
         }
         body
     }

@@ -5,7 +5,7 @@ use super::InductiveCheckState;
 use crate::checker::cache::memo;
 use crate::checker::context::TcCtx;
 use crate::checker::tc::TypeChecker;
-use crate::checker::value::{Closure, EMPTY_ENV, ElimView, RigidHead, S, V, Value};
+use crate::checker::value::{Closure, EMPTY_ENV, ElimView, RigidHead, S, SpineArgs, V, Value};
 use crate::outcome::{ensure, reject};
 use crate::term::expr::Expr::{App, Const, Pi, Var};
 use crate::term::hash::FxHashSet;
@@ -23,7 +23,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
             let Value::Pi { domain, body, .. } = self.val(cur) else {
                 // We only need to know that it's a valid ind-app for SOMETHING in the block, since
                 // this is only a binder in the constructor, not the end of the telescope.
-                ensure!(self.which_valid_ind_app_v(st, depth, cur).is_some());
+                ensure!(self.inductive_application(st, depth, cur).is_some());
                 return;
             };
             let (domain, body) = (domain, body);
@@ -36,20 +36,19 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
             depth += 1;
         }
     }
-    pub(super) fn get_i_indices_at(
+    pub(super) fn inductive_indices(
         &mut self,
         st: &InductiveCheckState,
-        ind_ty_app: ExprId,
-        v: V,
         depth: u32,
-    ) -> (usize, Vec<ExprId>) {
-        let valid_app_idx = self.which_valid_ind_app_v(st, depth, v).unwrap();
-        let (_, ctor_args_wo_params) = self.ctx.unfold_apps_rev(ind_ty_app);
-        // Compensate for stack-like unfold
-        let keep = ctor_args_wo_params
-            .len()
-            .saturating_sub(st.local_params.len());
-        (valid_app_idx, ctor_args_wo_params[..keep].to_vec())
+        result: V,
+    ) -> Option<(usize, Vec<ExprId>)> {
+        let (ind, args) = self.inductive_application(st, depth, result)?;
+        let indices = args
+            .into_iter()
+            .skip(st.local_params.len())
+            .map(|v| self.quote(depth, v))
+            .collect();
+        Some((ind, indices))
     }
     pub(super) fn inst_params_at(&mut self, e: ExprId, num_params: usize, depth: u16) -> ExprId {
         let n = u16::try_from(num_params).expect("parameter count exceeds u16");
@@ -117,12 +116,12 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
     fn is_bvar_at(&self, v: V, level: u32) -> bool {
         matches!(self.val(v), Value::Rigid { head: RigidHead::BVar(l, _), spine } if l == level && self.vals().is_head(spine))
     }
-    pub(super) fn which_valid_ind_app_v(
+    pub(super) fn inductive_application(
         &mut self,
         st: &InductiveCheckState,
         depth: u32,
         v: V,
-    ) -> Option<usize> {
+    ) -> Option<(usize, SpineArgs)> {
         let f = self.force_all(depth, v);
         let Value::Rigid {
             head: RigidHead::Inductive(name, levels),
@@ -133,21 +132,10 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
             return None;
         };
         let pos = st
-            .ind_consts
+            .all_inductives_incl_specialized
             .iter()
-            .copied()
-            .position(|x| match self.ctx.ex(x) {
-                Const { name: n, .. } => n == name,
-                _ => panic!(),
-            })?;
-        let Const {
-            levels: expected_levels,
-            ..
-        } = self.ctx.ex(st.ind_consts[pos])
-        else {
-            return None;
-        };
-        if !self.ctx.eq_antisymm_many(levels, expected_levels) {
+            .position(|ind| ind.name == name)?;
+        if !self.ctx.eq_antisymm_many(levels, st.uparams) {
             return None;
         }
         let num_params = st.local_params.len();
@@ -168,24 +156,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
                 return None;
             }
         }
-        Some(pos)
-    }
-    fn is_valid_ind_app_v(
-        &mut self,
-        st: &InductiveCheckState,
-        parent_ind_name: NameId,
-        depth: u32,
-        v: V,
-    ) -> bool {
-        let f = self.force_all(depth, v);
-        let Value::Rigid {
-            head: RigidHead::Inductive(name, _),
-            ..
-        } = self.val(f)
-        else {
-            return false;
-        };
-        name == parent_ind_name && self.which_valid_ind_app_v(st, depth, f).is_some()
+        Some((pos, args))
     }
     pub(crate) fn check_ctor(
         &mut self,
@@ -228,7 +199,13 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         }
         // The end of the constructor has to be of the form `parentIndConst params* indices*`
         // as in `List A` or `Nat.le x y`
-        ensure!(self.is_valid_ind_app_v(st, parent_ind_name, depth, cur));
+        ensure!(
+            self.inductive_application(st, depth, cur)
+                .is_some_and(|(ind, _)| {
+                    st.all_inductives_incl_specialized[ind].name == parent_ind_name
+                }),
+            "constructor must return its inductive applied to the block parameters and indices"
+        );
     }
 }
 
