@@ -44,7 +44,8 @@ pub struct Parser {
     terms: Terms,
     names_by_idx: Vec<Option<NameId>>,
     levels_by_idx: Vec<Option<LevelId>>,
-    exprs_by_idx: Vec<Option<ExprId>>,
+    exprs_by_idx: Option<Vec<Option<ExprId>>>,
+    quot_type: ExprId,
     declars: FxIndexMap<NameId, Declar>,
     decl_of: Vec<u32>,
     config: Config,
@@ -733,11 +734,16 @@ impl Parser {
         let mut levels_by_idx = Vec::with_capacity(input_len / 1024 + 1);
         levels_by_idx.push(Some(zero));
         terms.exprs.items.reserve(input_len / 48);
+        let quot_type = ExprId::new(
+            terms.exprs.intern(ExprNode::leaf(Expr::Sort { level: ZERO })),
+            false,
+        );
         Self {
             terms,
             names_by_idx,
             levels_by_idx,
-            exprs_by_idx: Vec::with_capacity(input_len / 48),
+            exprs_by_idx: None,
+            quot_type,
             declars: new_fx_index_map(),
             decl_of: Vec::new(),
             config,
@@ -767,7 +773,14 @@ impl Parser {
     #[inline(always)]
     fn push_expr(&mut self, expected: BackRef, node: ExprNode) {
         let id = ExprId::new(self.terms.exprs.push(node), false);
-        put_at(&mut self.exprs_by_idx, expected.index() as usize, id);
+        let idx = expected.index();
+        if idx == id.raw() - 1 && self.exprs_by_idx.is_none() {
+            return;
+        }
+        let remap = self
+            .exprs_by_idx
+            .get_or_insert_with(|| (1..id.raw()).map(|i| Some(ExprId::from_raw(i))).collect());
+        put_at(remap, idx as usize, id);
     }
 
     fn get_name(&self, idx: u32) -> NameId {
@@ -807,8 +820,13 @@ impl Parser {
     }
 
     fn get_expr(&self, idx: u32) -> ExprId {
-        match self.exprs_by_idx.get(idx as usize).copied().flatten() {
-            Some(p) => p,
+        match &self.exprs_by_idx {
+            None if (idx as usize) < self.terms.exprs.items.len() - 1 => ExprId::from_raw(idx + 1),
+            Some(remap) => remap
+                .get(idx as usize)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| undefined_index("expression", idx)),
             None => undefined_index("expression", idx),
         }
     }
@@ -1408,17 +1426,15 @@ impl Parser {
             }
             Quot { name } => {
                 let name = self.get_name(name);
-                let ty = ExprId::new(
-                    self.terms
-                        .exprs
-                        .intern(ExprNode::leaf(Expr::Sort { level: ZERO })),
-                    false,
-                );
                 let uparams = LevelsId::new(self.terms.lists.intern_ref(&[][..]), false);
                 self.add_declar(
                     name,
                     Declar::Quot {
-                        info: DeclarInfo { name, uparams, ty },
+                        info: DeclarInfo {
+                            name,
+                            uparams,
+                            ty: self.quot_type,
+                        },
                     },
                 );
             }
