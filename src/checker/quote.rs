@@ -50,11 +50,7 @@ impl TypeChecker<'_, '_> {
 
     fn quote_rigid_head(&mut self, depth: u32, head: RigidHead) -> ExprId {
         match head {
-            RigidHead::BVar(lvl, _) => {
-                assert!(lvl < depth, "quote: bound variable escaped its binder");
-                let idx = u16::try_from(depth - 1 - lvl).expect("quote: binder depth exceeds u16");
-                self.ctx.mk_var(idx)
-            }
+            RigidHead::BVar(lvl, _) => self.ctx.var_at(depth, lvl),
             RigidHead::Axiom(n, ls)
             | RigidHead::Ctor(n, ls)
             | RigidHead::Recursor(n, ls)

@@ -3,7 +3,7 @@
 
 //! Implementation of Lean expressions
 use crate::checker::context::TcCtx;
-use crate::outcome::{ensure_eq, reject};
+use crate::outcome::ensure_eq;
 use crate::term::hash::FxHashMap;
 use crate::term::id::{BigId, ExprId, LevelId, LevelsId, NameId, StrId, ZERO};
 use Expr::{App, Const, Lambda, Let, NatLit, Pi, Proj, Sort, StringLit, Var};
@@ -328,22 +328,6 @@ impl TcCtx<'_> {
             .ex(e)
             .map_children(|child, binders| f(self, child, binders));
         self.rebuild_expr(e, expr)
-    }
-
-    pub(crate) fn inst_forall_params(
-        &mut self,
-        mut e: ExprId,
-        n: usize,
-        all_args: &[ExprId],
-    ) -> ExprId {
-        for _ in 0..n {
-            if let Pi { body, .. } = self.ex(e) {
-                e = body;
-            } else {
-                reject!("type has fewer binders than arguments")
-            }
-        }
-        self.inst_open(e, &all_args[0..n])
     }
 
     pub(crate) fn lift(&mut self, e: ExprId, cutoff: u16, amount: u16) -> ExprId {

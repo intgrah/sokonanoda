@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{CtorHeader, IndTyHeader, InductiveCheckState};
-use crate::checker::env::{ConstructorData, InductiveData};
+use crate::checker::env::{DeclarInfo, InductiveData};
 use crate::checker::tc::TypeChecker;
 use crate::outcome::{ensure, ensure_eq};
 use crate::term::expr::Expr::App;
-use crate::term::id::ExprId;
+use crate::term::hash::FxHashMap;
+use crate::term::id::{ExprId, LevelsId};
 
 impl<'x, 't: 'x> TypeChecker<'x, 't> {
     pub(super) fn specialize_nested(
@@ -14,15 +15,12 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         t_from_file: &InductiveData,
         unmodified_tys_ctors: Vec<IndTyHeader>,
     ) -> InductiveCheckState {
-        let (local_params, _instd) =
-            self.get_local_params(unmodified_tys_ctors[0].ty, t_from_file.num_params);
+        let local_params = self
+            .open_params(unmodified_tys_ctors[0].ty, t_from_file.num_params)
+            .quote_domains(self);
 
-        let mut st = InductiveCheckState::new(
-            t_from_file.info.uparams,
-            u16::try_from(local_params.len()).unwrap(),
-            unmodified_tys_ctors,
-            local_params,
-        );
+        let mut st =
+            InductiveCheckState::new(t_from_file.info.uparams, unmodified_tys_ctors, local_params);
         // Collect the new `NestedNewType` items constructed from any actually nested inductives.
         self.specialize_nested_aux(&mut st);
 
@@ -34,70 +32,64 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         }
         st
     }
-    /// This function does two important things, and it sort of needs to do them together.
-    ///
-    /// 1. it adds any new specialized inductive types needed to handle nested inductives to the state.
-    ///    For example, in the declaration for `Lean.Syntax`, adding `_nested.Array_X` to
-    ///    `st.all_inductives_incl_specialized`.
-    ///
-    /// 2. it goes through the constructors of all the inductives, including the newly added specialized
-    ///    ones, and finds instances of nested types, replacing them in with instances of the specialized types.
-    ///    For example, replacing the occurrence of `Array Syntax` in the `Lean.Syntax.node` constructor
-    ///    with `_nested.Array_N`.
     fn specialize_nested_aux(&mut self, st: &mut InductiveCheckState) {
+        let num_params = st.num_params();
         let mut i = 0usize;
-        // `all_inductives_incl_specialized` begins as just the unmodified `IndTyHeader`
-        // elements.
-        //
-        // Throughout the loop, calls to `replace_all_nested` may expand the list
-        // of inductive type headers with new specialized types if this is a nested
-        // inductive.
         while i < st.all_inductives_incl_specialized.len() {
-            let mut new_ctors_for_i = Vec::new();
-            for adjusted_ctor in &(st.all_inductives_incl_specialized[i].clone()).ctors {
-                let (ctor_local_params, ctor_type_instd) =
-                    self.get_local_params(adjusted_ctor.ty, st.num_params());
-                let replaced_ctor_wo_params = self.replace_all_nested(ctor_type_instd, st, 0);
-                let replaced_ctor_w_params =
-                    self.mk_pis_dep(ctor_local_params.as_slice(), 0, replaced_ctor_wo_params);
-                new_ctors_for_i.push(CtorHeader {
-                    name: adjusted_ctor.name,
-                    ty: replaced_ctor_w_params,
-                });
+            let mut ctors = std::mem::take(&mut st.all_inductives_incl_specialized[i].ctors);
+            for ctor in &mut ctors {
+                let params = self.open_params(ctor.ty, num_params);
+                let fields = self.open_telescope(params.end(), params.result);
+                let params = params.quote_domains(self);
+                let result = self.quote(fields.end(), fields.result);
+                let fields = fields.quote_domains(self);
+                let fields_and_result = self.mk_pis_dep(&fields, 0, result);
+                let specialized =
+                    self.replace_all_nested(fields_and_result, st, 0, &mut FxHashMap::default());
+                ctor.ty = self.mk_pis_dep(&params, 0, specialized);
             }
-            // update the constructors for the inductive `i` with the replaced constructors.
-            let Some(old) = st.all_inductives_incl_specialized.get_mut(i) else {
-                panic!("inductive type {i} is missing")
-            };
-            // e.g. replace the base `Syntax.node` with the updated one that replaces `Array`.
-            old.ctors = new_ctors_for_i;
+            st.all_inductives_incl_specialized[i].ctors = ctors;
             i += 1;
         }
     }
-    fn is_nested_ind_app(
+    fn specialize_header_type(
         &mut self,
-        st: &InductiveCheckState,
-        e: ExprId,
+        info: DeclarInfo,
+        levels: LevelsId,
+        params: &[ExprId],
         offset: u16,
-    ) -> Option<InductiveData> {
+        block_params: &[ExprId],
+    ) -> ExprId {
+        let ty = self.ctx.subst_expr_levels(info.ty, info.uparams, levels);
+        let count = u16::try_from(params.len()).expect("parameter count exceeds u16");
+        let params_scope = self.open_params(ty, count);
+        let body = self.quote(params_scope.end(), params_scope.result);
+        let applied = self.ctx.inst_open(body, params);
+        let lowered = self.ctx.lower(applied, 0, offset);
+        self.mk_pis_dep(block_params, 0, lowered)
+    }
+
+    fn replace_if_nested(
+        &mut self,
+        e: ExprId,
+        st: &mut InductiveCheckState,
+        offset: u16,
+    ) -> Option<ExprId> {
         if !matches!(self.ctx.ex(e), App { .. }) {
             return None;
         }
-        let (_f, name, _levels, args) = self.ctx.unfold_const_apps(e)?;
-        // If this is an application of an inductive, like `Array A`
-        let ind_ty_declar @ InductiveData { num_params, .. } = self.env.get_inductive(name)?;
-        if (*num_params as usize) > args.len() {
-            return None;
-        }
-        let params = &args[..usize::from(*num_params)];
-        let is_nested = params.iter().any(|&p| {
-            self.ctx.find_const(p, |n| {
+        let (head, name, levels, args) = self.ctx.unfold_const_apps(e)?;
+        let env = self.env;
+        let container = env.get_inductive(name)?;
+        let (params, indices) = args.split_at_checked(usize::from(container.num_params))?;
+        let nested = params.iter().any(|&param| {
+            self.ctx.find_const(param, |n| {
                 st.all_inductives_incl_specialized
                     .iter()
-                    .any(|new_ty| new_ty.name == n)
+                    .any(|ind| ind.name == n)
             })
         });
-        if !is_nested {
+        if !nested {
             return None;
         }
         ensure!(
@@ -106,157 +98,84 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
                 .any(|&p| self.ctx.has_loose_bvar_below(p, offset)),
             "a nested type may only be applied to the block's parameters"
         );
-        Some(ind_ty_declar.clone())
-    }
-    /// *THIS METHOD MAY PUSH NEW SPECIALIZED INDUCTIVES TO THE STATE*
-    ///
-    /// `e` is a constructor or part of some constructor for an inductive or specialized inductive
-    /// in this block.
-    ///
-    ///
-    /// if `e` is a nested occurrence/application, like the `Array Syntax` argument to
-    /// the `Lean.Syntax.node` constructor, replace `Array Syntax` with `_nested.Array_X`.
-    fn replace_if_nested(
-        &mut self,
-        e: ExprId,
-        st: &mut InductiveCheckState,
-        offset: u16,
-    ) -> Option<ExprId> {
-        // Using the `Lean.Syntax.node` constructor as an example, if `e` is the application of
-        // `Array Lean.Syntax`, this variable will be the base declaration for `Array`.
-        let nested_container_ty = self.is_nested_ind_app(st, e, offset)?;
-        // Get the `Array` from `Array Syntax`
-        let (f, i_name, i_levels, args) = self.ctx.unfold_const_apps(e).unwrap();
-        assert!(nested_container_ty.num_params as usize <= args.len());
-        // Reapply the portion of the unfolded applications that is the parameters.
-        let i_as = self.ctx.foldl_apps(
-            f,
-            args.iter()
-                .copied()
-                .take(nested_container_ty.num_params as usize),
-        );
-        let i_params = self.ctx.lower(i_as, 0, offset);
-        let outgoing_param_vars = self.param_vars(st, offset);
 
-        if let Some((aux_i_name, _)) = st
+        let applied = self.ctx.foldl_apps(head, params.iter().copied());
+        let key = self.ctx.lower(applied, 0, offset);
+        let mut specialization = st
             .nested_to_unspecialized_ty
             .iter()
-            .find(|(_name, expr)| **expr == i_params)
-        {
-            let f = self.ctx.mk_const(*aux_i_name, st.uparams);
-            let f = self.ctx.foldl_apps(f, outgoing_param_vars.iter().copied());
-            let f = self.ctx.foldl_apps(
-                f,
-                (args[(nested_container_ty.num_params as usize)..args.len()])
-                    .iter()
-                    .copied(),
-            );
-            Some(f)
-        } else {
-            let mut result: Option<ExprId> = None;
-            // `Array`, `List`, and any mutuals in the appropriate block etc.
-            for nested_container_name in nested_container_ty.all_ind_names.iter().copied() {
-                // The inductive declaration for the container type, like `Array`
+            .find_map(|(&specialized, &original)| (original == key).then_some(specialized));
+        if specialization.is_none() {
+            for &member in container.all_ind_names.iter() {
                 let InductiveData {
-                    info: container_ty_info,
-                    all_ctor_names: all_nested_container_ctor_names,
+                    info,
+                    all_ctor_names,
                     ..
-                } = self.env.get_inductive(nested_container_name)?;
-                // `i_levels` is the set of uparams we actually found in the declaration we're checking,
-                // so the set of uparams in `Lean.Syntax`, as opposed to the uparam declars for `Array`
-                let js = {
-                    let base_const = self.ctx.mk_const(nested_container_name, i_levels);
-                    self.ctx.foldl_apps(
-                        base_const,
-                        (args[0..nested_container_ty.num_params as usize])
-                            .iter()
-                            .copied(),
-                    )
-                };
+                } = env.get_inductive(member)?;
+                let prefix = self.ctx.str1("_nested");
+                let base = self.ctx.concat_name(prefix, member);
+                let specialized = self.mk_unique_name(base, st);
+                let member_head = self.ctx.mk_const(member, levels);
+                let applied = self.ctx.foldl_apps(member_head, params.iter().copied());
+                let original = self.ctx.lower(applied, 0, offset);
+                st.nested_to_unspecialized_ty.insert(specialized, original);
 
-                // Example: From `Array`, make `_nested.Array_1`
-                let aux_nested_container_name = {
-                    let nested_pfx = self.ctx.str1("_nested");
-                    let base = self.ctx.concat_name(nested_pfx, nested_container_name);
-                    self.mk_unique_name(base, st)
-                };
-                // Replace the telescope on the auxiliary declaration to match the declaration
-                // we're currently checking. Can also add parameters as needed.
-                let nested_container_aux_type = {
-                    let base = self.ctx.subst_expr_levels(
-                        container_ty_info.ty,
-                        container_ty_info.uparams,
-                        i_levels,
-                    );
-                    let instd = self.ctx.inst_forall_params(
-                        base,
-                        nested_container_ty.num_params as usize,
-                        args.as_slice(),
-                    );
-                    let instd = self.ctx.lower(instd, 0, offset);
-                    let params = st.local_params.clone();
-                    self.mk_pis_dep(params.as_slice(), 0, instd)
-                };
-                let jsprime = self.ctx.lower(js, 0, offset);
-                st.nested_to_unspecialized_ty
-                    .insert(aux_nested_container_name, jsprime);
-                if nested_container_name == i_name {
-                    let f = self.ctx.mk_const(aux_nested_container_name, st.uparams);
-                    let f = self.ctx.foldl_apps(f, outgoing_param_vars.iter().copied());
-                    let args = &args[nested_container_ty.num_params as usize..args.len()];
-                    let f = self.ctx.foldl_apps(f, args.iter().copied());
-                    result = Some(f);
-                }
-                let mut auxj_ctors = Vec::<CtorHeader>::new();
-                for j_ctor_name in all_nested_container_ctor_names.iter().copied() {
-                    let ConstructorData {
-                        info: j_ctor_info, ..
-                    } = self.env.get_constructor(j_ctor_name)?;
-                    // Replace `Array.mk` with `_nested.Array_2.mk`
-                    let auxj_ctor_name = self.ctx.replace_pfx(
-                        j_ctor_name,
-                        nested_container_name,
-                        aux_nested_container_name,
-                    );
-                    let auxj_ctor_type =
-                        self.ctx
-                            .subst_expr_levels(j_ctor_info.ty, j_ctor_info.uparams, i_levels);
-                    let auxj_ctor_type = self.ctx.inst_forall_params(
-                        auxj_ctor_type,
-                        nested_container_ty.num_params as usize,
-                        args.as_slice(),
-                    );
-                    let auxj_ctor_type = self.ctx.lower(auxj_ctor_type, 0, offset);
-                    let params = st.local_params.clone();
-                    let auxj_ctor_type = self.mk_pis_dep(params.as_slice(), 0, auxj_ctor_type);
-                    auxj_ctors.push(CtorHeader {
-                        name: auxj_ctor_name,
-                        ty: auxj_ctor_type,
+                let ty =
+                    self.specialize_header_type(*info, levels, params, offset, &st.local_params);
+                let mut ctors = Vec::with_capacity(all_ctor_names.len());
+                for &ctor_name in all_ctor_names.iter() {
+                    let ctor = env.get_constructor(ctor_name)?;
+                    ctors.push(CtorHeader {
+                        name: self.ctx.replace_pfx(ctor_name, member, specialized),
+                        ty: self.specialize_header_type(
+                            ctor.info,
+                            levels,
+                            params,
+                            offset,
+                            &st.local_params,
+                        ),
                     });
                 }
                 st.all_inductives_incl_specialized.push(IndTyHeader {
-                    name: aux_nested_container_name,
-                    ty: nested_container_aux_type,
-                    ctors: auxj_ctors,
+                    name: specialized,
+                    ty,
+                    ctors,
                 });
+                if member == name {
+                    specialization = Some(specialized);
+                }
             }
-            result
         }
+
+        let head = self.ctx.mk_const(specialization?, st.uparams);
+        let params = u32::from(st.num_params());
+        let result = self
+            .ctx
+            .apply_binders(head, params + u32::from(offset), 0..params);
+        Some(self.ctx.foldl_apps(result, indices.iter().copied()))
     }
+
     fn replace_all_nested(
         &mut self,
         e: ExprId,
         st: &mut InductiveCheckState,
         offset: u16,
+        replaced: &mut FxHashMap<(ExprId, u16, usize), ExprId>,
     ) -> ExprId {
+        let key = (e, offset, st.all_inductives_incl_specialized.len());
+        if let Some(&r) = replaced.get(&key) {
+            return r;
+        }
         // Try to replace locally before traversing into the lower parts.
-        if let Some(eprime) = self.replace_if_nested(e, st, offset) {
+        let r = if let Some(eprime) = self.replace_if_nested(e, st, offset) {
             eprime
         } else {
             let expr = self.ctx.ex(e).map_children(|child, binders| {
-                self.replace_all_nested(child, st, offset + binders)
+                self.replace_all_nested(child, st, offset + binders, replaced)
             });
             self.ctx.rebuild_expr(e, expr)
-        }
+        };
+        replaced.insert(key, r);
+        r
     }
 }

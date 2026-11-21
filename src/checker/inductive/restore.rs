@@ -153,17 +153,17 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         // aux2nested elem := (_nested.Array_1, (Array.[0] Lean.Syntax.[]))
         // aux2nested elem := (_nested.List_2, (List.[0] Lean.Syntax.[]))
         if let Some(nested) = st.nested_to_unspecialized_ty.get(&c_name) {
-            debug_assert!(e_args.len() >= st.num_params as usize);
+            debug_assert!(e_args.len() >= num_params);
             let nested = *nested;
             let inner = self.inst_params_at(nested, num_params, depth);
             let outer = self
                 .ctx
-                .foldl_apps(inner, e_args.iter().copied().skip(st.num_params as usize));
+                .foldl_apps(inner, e_args.iter().copied().skip(num_params));
             return Some(outer);
         }
         let (nested_no_inst, aux_i_name) = self.get_nested_if_aux_ctor(st, c_name)?;
 
-        debug_assert!(e_args.len() >= st.num_params as usize);
+        debug_assert!(e_args.len() >= num_params);
         let nested_inst = self.inst_params_at(nested_no_inst, num_params, depth);
         let (nested_f, i_args) = self.ctx.unfold_apps(nested_inst);
         // Replace one of the nested constructor applications with a regular ctor application.
@@ -180,7 +180,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
                 let inner = self.ctx.foldl_apps(cprime, i_args.iter().copied());
                 let outer = self
                     .ctx
-                    .foldl_apps(inner, e_args.iter().copied().skip(st.num_params as usize));
+                    .foldl_apps(inner, e_args.iter().copied().skip(num_params));
                 Some(outer)
             }
             _ => panic!("Should be const"),

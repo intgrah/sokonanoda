@@ -463,6 +463,24 @@ impl<'t> TcCtx<'t> {
         self.alloc_expr(ExprNode::leaf(Expr::Const { name, levels }))
     }
 
+    pub(crate) fn var_at(&mut self, depth: u32, level: u32) -> ExprId {
+        assert!(level < depth, "bound variable escaped its binder");
+        self.mk_var(u16::try_from(depth - 1 - level).expect("variable index exceeds u16"))
+    }
+
+    pub(crate) fn apply_binders(
+        &mut self,
+        mut head: ExprId,
+        depth: u32,
+        levels: std::ops::Range<u32>,
+    ) -> ExprId {
+        for level in levels {
+            let var = self.var_at(depth, level);
+            head = self.mk_app(head, var);
+        }
+        head
+    }
+
     pub fn mk_app(&mut self, fun: ExprId, arg: ExprId) -> ExprId {
         let node = ExprNode::app(fun, &self.node(fun), arg, &self.node(arg));
         self.alloc_expr(node)
