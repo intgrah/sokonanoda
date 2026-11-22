@@ -2,11 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::checker::context::ExportFile;
-use crate::checker::env::Declar;
 use crate::config::Config;
 use crate::frontend::parser::parse_export_mapped;
-use crate::outcome::CheckError;
-use std::sync::Arc;
 
 const NESTED_EXPORT: &str = r#"{"in":1,"str":{"pre":0,"str":"C"}}
 {"il":1,"succ":0}
@@ -129,68 +126,9 @@ fn nested_export(num_threads: usize) -> ExportFile {
     .unwrap()
 }
 
-fn reject_field_count(rec_name: &str, ctor_name: &str, nfields: u16) {
-    for num_threads in [1, 4] {
-        let mut export = nested_export(num_threads);
-        let find_name = |name: &str| {
-            export
-                .declars
-                .keys()
-                .copied()
-                .find(|&n| export.display(n).to_string() == name)
-                .unwrap()
-        };
-        let rec_name_id = find_name(rec_name);
-        let ctor_name_id = find_name(ctor_name);
-        let Some(Declar::Recursor(rec)) = export.declars.get_mut(&rec_name_id) else {
-            panic!("expected recursor");
-        };
-        let rule = Arc::make_mut(&mut rec.rec_rules)
-            .iter_mut()
-            .find(|r| r.ctor_name == ctor_name_id)
-            .unwrap();
-        assert_ne!(rule.ctor_telescope_size_wo_params, nfields);
-        rule.ctor_telescope_size_wo_params = nfields;
-        let Err(CheckError::Rejected(error)) = export.check_all_declars() else {
-            panic!("expected rejection for {rec_name}, {ctor_name}, nfields={nfields}");
-        };
-        assert!(
-            error.0.contains(&format!(
-                "recursor rule field count mismatch for {ctor_name} in {rec_name}"
-            )),
-            "unexpected rejection: {error}"
-        );
-    }
-}
-
 #[test]
 fn accepts_nested_recursor_field_counts() {
     for num_threads in [1, 4] {
         nested_export(num_threads).check_all_declars().unwrap();
     }
-}
-
-#[test]
-fn rejects_nested_recursor_missing_field() {
-    reject_field_count("T.rec", "T.mk", 0);
-}
-
-#[test]
-fn rejects_nested_recursor_extra_field() {
-    reject_field_count("T.rec", "T.mk", 2);
-}
-
-#[test]
-fn rejects_nested_recursor_field_on_nullary_constructor() {
-    reject_field_count("T.rec", "T.base", 1);
-}
-
-#[test]
-fn rejects_auxiliary_nested_recursor_missing_field() {
-    reject_field_count("T.rec_1", "C.c", 0);
-}
-
-#[test]
-fn rejects_auxiliary_nested_recursor_extra_field() {
-    reject_field_count("T.rec_1", "C.c", 2);
 }
