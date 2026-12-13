@@ -3,7 +3,7 @@
 
 use crate::checker::cache::memo;
 use crate::checker::tc::TypeChecker;
-use crate::checker::value::{EMPTY_ENV, ElimView, RigidHead, S, Spine, V, Value};
+use crate::checker::value::{EMPTY_ENV, Elim, RigidHead, S, Spine, V, Value};
 use crate::term::id::ExprId;
 
 impl TypeChecker<'_, '_> {
@@ -64,12 +64,12 @@ impl TypeChecker<'_, '_> {
             Spine::Empty => head,
             Spine::Snoc { prev, elim, .. } => {
                 let prefix = self.quote_spine(depth, head, prev);
-                match elim.view() {
-                    ElimView::App(a) => {
+                match elim {
+                    Elim::App(a) => {
                         let a = self.quote(depth, a);
                         self.ctx.mk_app(prefix, a)
                     }
-                    ElimView::Proj { ty_name, idx } => self.ctx.mk_proj(ty_name, idx, prefix),
+                    Elim::Proj(ty_name, idx) => self.ctx.mk_proj(ty_name, idx, prefix),
                 }
             }
         }

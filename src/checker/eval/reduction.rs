@@ -7,7 +7,7 @@ use crate::checker::nat::{
     nat_div, nat_gcd, nat_land, nat_lor, nat_mod, nat_shl, nat_shr, nat_sub, nat_xor,
 };
 use crate::checker::tc::TypeChecker;
-use crate::checker::value::{EMPTY_ENV, Elim, ElimView, RigidHead, Spine, V, VT, Value};
+use crate::checker::value::{EMPTY_ENV, Elim, RigidHead, Spine, V, VT, Value};
 use crate::outcome::reject;
 use crate::term::id::{BigId, LevelsId, NameId, StrId};
 use num_bigint::BigUint;
@@ -42,10 +42,8 @@ impl TypeChecker<'_, '_> {
                     && inductive_name == ty_name
                 {
                     let np = usize::from(num_params);
-                    if let Some(ElimView::App(field)) = self
-                        .vals()
-                        .spine_get(spine, np + usize::from(idx))
-                        .map(Elim::view)
+                    if let Some(Elim::App(field)) =
+                        self.vals().spine_get(spine, np + usize::from(idx))
                     {
                         return field;
                     }
@@ -846,7 +844,7 @@ impl TypeChecker<'_, '_> {
                     if Some(name) == self.ctx.export_file.name_cache.nat_succ
                         && let Spine::Snoc { prev, elim, .. } = self.vals().spine(spine)
                         && self.vals().is_head(prev)
-                        && let ElimView::App(a) = elim.view()
+                        && let Elim::App(a) = elim
                     {
                         succs += 1;
                         cur = a;

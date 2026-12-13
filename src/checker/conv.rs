@@ -5,7 +5,7 @@ use crate::checker::env::{Declar, ReducibilityHint};
 use crate::checker::relevance::{MAX_TRACKED, Sig, app_prefix_len};
 use crate::checker::tc::TypeChecker;
 use crate::checker::value::{
-    E, EMPTY_ENV, Elim, ElimView, EnvView, RigidHead, S, Spine, UnfoldHead, V, VT, Value,
+    E, EMPTY_ENV, Elim, EnvView, RigidHead, S, Spine, UnfoldHead, V, VT, Value,
 };
 use crate::term::id::{ExprId, LevelId, LevelsId, NameId};
 fn rigid_head_eq(hx: RigidHead, hy: RigidHead) -> bool {
@@ -438,26 +438,13 @@ impl TypeChecker<'_, '_> {
         }
         let mut out = ProbePairs::new();
         for (idx, ea, eb) in elims.into_iter().rev() {
-            match (ea.view(), eb.view()) {
-                (ElimView::App(va), ElimView::App(vb)) => {
+            match (ea, eb) {
+                (Elim::App(va), Elim::App(vb)) => {
                     if !(idx < limit && sig.arg_is_ignorable(idx)) {
                         out.push((va, vb));
                     }
                 }
-                (
-                    ElimView::Proj {
-                        ty_name: tx,
-                        idx: ix,
-                    },
-                    ElimView::Proj {
-                        ty_name: ty,
-                        idx: iy,
-                    },
-                ) => {
-                    if tx != ty || ix != iy {
-                        return None;
-                    }
-                }
+                _ if ea == eb => {}
                 _ => return None,
             }
         }
@@ -585,25 +572,15 @@ impl TypeChecker<'_, '_> {
                 if !self.unify_spine(depth, pa, pb, sig, limit) {
                     return false;
                 }
-                match (ea.view(), eb.view()) {
-                    (ElimView::App(va), ElimView::App(vb)) => {
+                match (ea, eb) {
+                    (Elim::App(va), Elim::App(vb)) => {
                         let idx = self.vals().spine_len(pa);
                         if idx < limit && sig.arg_is_ignorable(idx) {
                             return true;
                         }
                         self.unify(depth, va, vb)
                     }
-                    (
-                        ElimView::Proj {
-                            ty_name: tx,
-                            idx: ix,
-                        },
-                        ElimView::Proj {
-                            ty_name: ty,
-                            idx: iy,
-                        },
-                    ) => tx == ty && ix == iy,
-                    _ => false,
+                    _ => ea == eb,
                 }
             }
             _ => false,
@@ -840,7 +817,7 @@ impl TypeChecker<'_, '_> {
                 if Some(name) == self.ctx.export_file.name_cache.nat_succ
                     && let Spine::Snoc { prev, elim, .. } = self.vals().spine(spine)
                     && self.vals().is_head(prev)
-                    && let ElimView::App(a) = elim.view()
+                    && let Elim::App(a) = elim
                 {
                     return Some(a);
                 }

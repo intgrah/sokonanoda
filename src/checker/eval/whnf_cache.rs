@@ -3,9 +3,7 @@
 
 use crate::checker::cache::memo;
 use crate::checker::tc::TypeChecker;
-use crate::checker::value::{
-    Closure, E, EMPTY_ENV, ElimView, KeyTag, RigidHead, S, V, Value, kmix,
-};
+use crate::checker::value::{Closure, E, EMPTY_ENV, Elim, KeyTag, RigidHead, S, V, Value, kmix};
 use crate::term::id::{LevelsId, NameId};
 
 #[inline]
@@ -209,13 +207,13 @@ impl TypeChecker<'_, '_> {
         let mut acc = head;
         let mut closed = closed;
         for elim in self.vals().spine_to_vec(s) {
-            acc = match elim.view() {
-                ElimView::App(a) => {
+            acc = match elim {
+                Elim::App(a) => {
                     let (k, c) = self.global_key(a, depth)?;
                     closed &= c;
                     mix(acc, k)
                 }
-                ElimView::Proj { ty_name, idx } => mix(
+                Elim::Proj(ty_name, idx) => mix(
                     mix(acc, u128::from(ty_name.raw())),
                     u128::from(idx) | (1 << 60),
                 ),

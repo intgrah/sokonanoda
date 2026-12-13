@@ -147,11 +147,6 @@ pub enum Elim {
     Proj(NameId, u16),
 }
 
-pub enum ElimView {
-    App(V),
-    Proj { ty_name: NameId, idx: u16 },
-}
-
 impl Elim {
     #[inline]
     pub fn proj(ty_name: NameId, idx: u16) -> Self {
@@ -161,14 +156,6 @@ impl Elim {
     #[inline]
     pub fn is_app(self) -> bool {
         matches!(self, Elim::App(_))
-    }
-
-    #[inline]
-    pub fn view(self) -> ElimView {
-        match self {
-            Elim::App(v) => ElimView::App(v),
-            Elim::Proj(ty_name, idx) => ElimView::Proj { ty_name, idx },
-        }
     }
 }
 

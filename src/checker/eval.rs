@@ -4,9 +4,7 @@
 use crate::checker::cache::memo;
 use crate::checker::env::Declar;
 use crate::checker::tc::TypeChecker;
-use crate::checker::value::{
-    AppEntry, Closure, E, EMPTY_ENV, ElimView, RigidHead, S, Spine, V, Value,
-};
+use crate::checker::value::{AppEntry, Closure, E, EMPTY_ENV, Elim, RigidHead, S, Spine, V, Value};
 use crate::outcome::{ensure, reject};
 use crate::term::expr::{Expr, SPINE, SpineArgs, StoredExpr};
 use crate::term::id::{ExprId, LevelId, LevelsId, NameId, ZERO};
@@ -448,7 +446,7 @@ impl TypeChecker<'_, '_> {
             && Some(name) == self.ctx.export_file.name_cache.nat_succ
             && let Spine::Snoc { prev, elim, .. } = self.vals().spine(spine)
             && self.vals().is_head(prev)
-            && let ElimView::App(arg) = elim.view()
+            && let Elim::App(arg) = elim
             && let Some(n) = self.value_to_bignum_at(depth, arg, false)
         {
             let succ_lit = n + 1u8;
@@ -523,8 +521,8 @@ impl TypeChecker<'_, '_> {
     fn spine_type_with_value(&mut self, depth: u32, mut ty: V, prev_head: V, spine: S) -> V {
         let mut prev = prev_head;
         for elim in self.vals().spine_to_vec(spine) {
-            match elim.view() {
-                ElimView::App(a) => {
+            match elim {
+                Elim::App(a) => {
                     let ty_f = self.force_all(depth, ty);
                     match self.val(ty_f) {
                         Value::Pi { domain, body } => {
@@ -534,7 +532,7 @@ impl TypeChecker<'_, '_> {
                     }
                     prev = self.apply(depth, prev, a);
                 }
-                ElimView::Proj { ty_name, idx } => {
+                Elim::Proj(ty_name, idx) => {
                     ty = self
                         .proj_field_type_with(depth, prev, ty, ty_name, idx)
                         .unwrap_or_else(|| reject!("spine_type_with_value: bad proj"));
