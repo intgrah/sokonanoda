@@ -174,11 +174,11 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         let mut depth = 0u32;
         let mut env = EMPTY_ENV;
         let mut cur = self.value_of(ctor_type_cursor);
-        for i in 0..st.local_params.len() {
+        for &param in &st.local_params {
             let Value::Pi { domain, body, .. } = self.val(cur) else {
                 reject!("constructor type has fewer binders than the block parameters")
             };
-            let expected = self.eval(depth, env, st.local_params[i]);
+            let expected = self.eval(depth, env, param);
             ensure!(self.conv_types_at(depth, domain, expected), "def_eq failed");
             let fresh = self.mk_bvar_hc(depth, domain);
             env = self.env_extend(env, fresh);

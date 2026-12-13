@@ -157,7 +157,7 @@ impl StoredExpr {
         if self.mask & FAR_VARS != 0 {
             wide[&id.index()]
         } else {
-            u16::try_from(u64::BITS - self.mask.leading_zeros()).unwrap()
+            u16::try_from(self.mask.bit_width()).unwrap()
         }
     }
 

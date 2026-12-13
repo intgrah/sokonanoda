@@ -550,26 +550,11 @@ impl<'t> TcCtx<'t> {
         Some(self.alloc_expr(ExprNode::leaf(Expr::StringLit { lit })))
     }
 
-    #[cfg(test)]
-    pub fn mk_string_lit_quick(&mut self, s: &str) -> Option<ExprId> {
-        if !self.export_file.config.string_extension {
-            return None;
-        }
-        let lit = self.alloc_string(s);
-        self.mk_string_lit(lit)
-    }
-
     pub fn mk_nat_lit(&mut self, lit: BigId) -> Option<ExprId> {
         if !self.export_file.config.nat_extension {
             return None;
         }
         Some(self.alloc_expr(ExprNode::leaf(Expr::NatLit { lit })))
-    }
-
-    #[cfg(test)]
-    pub fn mk_nat_lit_quick(&mut self, n: BigUint) -> Option<ExprId> {
-        let lit = self.alloc_bignum(n)?;
-        self.mk_nat_lit(lit)
     }
 }
 
