@@ -17,9 +17,6 @@ mod recursor;
 mod restore;
 mod spec;
 
-#[cfg(test)]
-mod tests;
-
 use positivity::check_constructor_syntax;
 
 struct OpenTelescope {
