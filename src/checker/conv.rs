@@ -416,28 +416,14 @@ impl TypeChecker<'_, '_> {
     }
 
     fn probe_pairs(&self, sx: S, sy: S, sig: Sig, limit: u32) -> Option<ProbePairs> {
-        let (mut a, mut b) = (sx, sy);
-        let mut elims = smallvec::SmallVec::<[(u32, Elim, Elim); 8]>::new();
-        loop {
-            match (self.vals().spine(a), self.vals().spine(b)) {
-                (Spine::Empty, Spine::Empty) => break,
-                (
-                    Spine::Snoc {
-                        prev: pa, elim: ea, ..
-                    },
-                    Spine::Snoc {
-                        prev: pb, elim: eb, ..
-                    },
-                ) => {
-                    elims.push((self.vals().spine_len(pa), ea, eb));
-                    a = pa;
-                    b = pb;
-                }
-                _ => return None,
-            }
+        let vals = self.vals();
+        let len = vals.spine_len(sx);
+        if len != vals.spine_len(sy) {
+            return None;
         }
+        let elims = vals.elims_rev(sx).zip(vals.elims_rev(sy));
         let mut out = ProbePairs::new();
-        for (idx, ea, eb) in elims.into_iter().rev() {
+        for (idx, (ea, eb)) in (0..len).rev().zip(elims) {
             match (ea, eb) {
                 (Elim::App(va), Elim::App(vb)) => {
                     if !(idx < limit && sig.arg_is_ignorable(idx)) {
@@ -467,9 +453,9 @@ impl TypeChecker<'_, '_> {
         decided
     }
 
-    fn probe_pass(&mut self, depth: u32, pairs: &[(V, V)]) -> bool {
+    fn probe_pass(&mut self, depth: u32, rev_pairs: &[(V, V)]) -> bool {
         let mut decided = true;
-        for (va, vb) in pairs.iter().copied() {
+        for &(va, vb) in rev_pairs.iter().rev() {
             self.tc_cache.probe_budget = Self::PROBE_CAP;
             self.tc_cache.probe_exhausted = false;
             self.tc_cache.probe_depth = 1;
