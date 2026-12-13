@@ -5,8 +5,7 @@ use crate::checker::cache::Probe;
 use crate::checker::env::{Declar, ReducibilityHint};
 use crate::checker::tc::TypeChecker;
 use crate::checker::value::{
-    ConstKind, E, EMPTY_ENV, Elim, EnvView, Fibre, RigidHead, S, Spine, Type, UnfoldHead, V, VT,
-    Value,
+    ConstKind, E, EMPTY_ENV, Elim, EnvView, Fibre, RigidHead, S, Spine, UnfoldHead, V, VT, Value,
 };
 use crate::term::id::{ExprId, LevelId, NameId};
 
@@ -420,12 +419,7 @@ impl TypeChecker<'_, '_> {
                 None => tc.do_proj(depth, name, i, v),
             }
         });
-        let mut ty = Type::Known(self.const_head_type(ctor, levels));
-        for arg in params {
-            let (domain, body) = ty.binder(self, depth);
-            let env = self.env_extend(body.env, arg);
-            ty = self.instantiate(depth, body, env, Some(domain));
-        }
+        let mut ty = self.constructor_fields(depth, ctor, levels, &params);
         for i in 0..fields {
             let (domain, body) = ty.binder(self, depth);
             let d = domain.force(self, depth);

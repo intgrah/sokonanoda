@@ -9,12 +9,17 @@ use crate::checker::value::{
     Value,
 };
 use crate::outcome::{ensure, reject};
-use crate::term::expr::{Expr, SPINE, SpineArgs, StoredExpr};
+use crate::term::expr::{Expr, NEAR_VARS, SPINE, SpineArgs, StoredExpr, var_mask};
 use crate::term::id::{ExprId, LevelId, LevelsId, NameId, ZERO};
 
 mod environment;
 mod reduction;
 mod whnf_cache;
+
+pub(super) enum Projection {
+    Expr(E, ExprId),
+    Value(V),
+}
 
 impl Type {
     #[inline]
@@ -550,6 +555,107 @@ impl TypeChecker<'_, '_> {
         fibre
     }
 
+    pub(super) fn constructor_fields(
+        &mut self,
+        depth: u32,
+        ctor: NameId,
+        levels: LevelsId,
+        params: &[V],
+    ) -> Type {
+        let mut ty = Type::Known(self.const_head_type(ctor, levels));
+        for &arg in params {
+            let (domain, body) = ty.binder(self, depth);
+            let env = self.env_extend(body.env, arg);
+            ty = self.instantiate(depth, body, env, Some(domain));
+        }
+        ty
+    }
+
+    fn projection_dependencies(&self, mut e: ExprId, remaining: u16, check_prop: bool) -> u64 {
+        if remaining > NEAR_VARS {
+            return u64::MAX;
+        }
+        let mut needed = 0;
+        for shift in (0..remaining).rev() {
+            let Expr::Pi { binder_type, body } = self.ctx.ex(e) else {
+                return u64::MAX;
+            };
+            if shift == 0 || check_prop && !self.ctx.ignores_binder(body) {
+                needed |= self.ctx.mask(binder_type) << shift;
+            }
+            e = body;
+        }
+        needed
+    }
+
+    pub(super) fn projection_type(
+        &mut self,
+        depth: u32,
+        ty: V,
+        name: NameId,
+        idx: u16,
+        mut structure: Projection,
+    ) -> Type {
+        let ty = self.force_all(depth, ty);
+        let Some((ind_name, levels, args)) = self.vals().as_inductive_app(ty) else {
+            reject!("projection structure type is not an inductive")
+        };
+        ensure!(
+            ind_name == name,
+            "projection type name does not match the structure's inductive"
+        );
+        let Some(ind) = self.env.get_inductive(name) else {
+            reject!("unknown projection inductive")
+        };
+        let &[ctor] = &*ind.all_ctor_names else {
+            reject!("projection of an inductive without exactly one constructor")
+        };
+        let n = usize::from(ind.num_params);
+        ensure!(
+            args.len() == n + usize::from(ind.num_indices),
+            "projection structure type is not fully applied"
+        );
+        ensure!(
+            self.env.get_constructor(ctor).is_some(),
+            "unknown projection constructor"
+        );
+        let check_prop = matches!(structure, Projection::Expr(..)) && self.is_prop_type(depth, ty);
+        let fields = self.constructor_fields(depth, ctor, levels, &args[..n]);
+        let (mut domain, mut body) = fields.binder(self, depth);
+        let mask = self.projection_dependencies(body.body, idx, check_prop);
+        let mut i = 0;
+        loop {
+            if check_prop && (i == idx || self.ctx.has_loose_bvar(body.body, 0)) {
+                let d = domain.force(self, depth);
+                ensure!(
+                    self.is_prop_type(depth, d),
+                    "projection of a non-proof field from a Prop structure"
+                );
+                domain = Type::Known(d);
+            }
+            if i == idx {
+                return domain;
+            }
+            let arg = if mask & var_mask(idx - i - 1) != 0 && !self.ctx.ignores_binder(body.body) {
+                let v = match structure {
+                    Projection::Value(v) => v,
+                    Projection::Expr(env, e) => {
+                        let v = self.eval(depth, env, e);
+                        structure = Projection::Value(v);
+                        v
+                    }
+                };
+                self.do_proj(depth, name, i, v)
+            } else {
+                self.placeholder()
+            };
+            let env = self.env_extend(body.env, arg);
+            let fields = self.instantiate(depth, body, env, Some(domain));
+            (domain, body) = fields.binder(self, depth);
+            i += 1;
+        }
+    }
+
     pub(super) fn neutral_type(&mut self, depth: u32, v: V) -> V {
         self.lazy_type(depth, v).force(self, depth)
     }
@@ -598,10 +704,7 @@ impl TypeChecker<'_, '_> {
                 }
                 Elim::Proj(name, idx) => {
                     let t = ty.force(self, depth);
-                    Type::Known(
-                        self.proj_field_type_with(depth, v, t, name, idx)
-                            .unwrap_or_else(|| reject!("invalid projection")),
-                    )
+                    self.projection_type(depth, t, name, idx, Projection::Value(v))
                 }
             };
             self.vals_mut().set_ty(next, ty);

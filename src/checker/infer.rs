@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::checker::env::Declar;
+use crate::checker::eval::Projection;
 use crate::checker::tc::{InferFlag, TypeChecker};
 use crate::checker::value::{
     C, Closure, ConstKind, E, EMPTY_CTX, EMPTY_ENV, RigidHead, Type, V, Vals, Value,
@@ -217,7 +218,11 @@ impl TypeChecker<'_, '_> {
                 ty_name,
                 idx,
                 structure,
-            } => self.infer_proj_v(flag, depth, env, ctx, ty_name, idx, structure),
+            } => {
+                let ty = self.infer_value(flag, depth, env, ctx, structure);
+                self.projection_type(depth, ty, ty_name, idx, Projection::Expr(env, structure))
+                    .force(self, depth)
+            }
             _ => unreachable!(),
         };
 
@@ -260,68 +265,6 @@ impl TypeChecker<'_, '_> {
             ty = self.instantiate(depth, body, env, Some(domain));
         }
         ty.force(self, depth)
-    }
-
-    fn infer_proj_v(
-        &mut self,
-        flag: InferFlag,
-        depth: u32,
-        env: E,
-        ctx: C,
-        ty_name: NameId,
-        idx: u16,
-        structure: ExprId,
-    ) -> V {
-        let struct_ty = self.infer_value(flag, depth, env, ctx, structure);
-        let struct_ty_f = self.force_all(depth, struct_ty);
-        let struct_ty_is_prop = self.is_prop_type(depth, struct_ty_f);
-        let Value::Rigid {
-            head: RigidHead::Const(ConstKind::Inductive, ind_name, ind_levels),
-            spine,
-            ..
-        } = self.val(struct_ty_f)
-        else {
-            reject!("projection structure type is not an inductive")
-        };
-        ensure!(
-            ind_name == ty_name,
-            "projection type name does not match the structure's inductive"
-        );
-        let params = self
-            .vals()
-            .spine_apps(spine)
-            .expect("projection structure type has a non-applicative spine");
-        let (num_params, num_indices, ctor_name) = {
-            let ind = self
-                .env
-                .get_inductive(ind_name)
-                .expect("projection structure type is not an inductive");
-            ensure!(
-                ind.all_ctor_names.len() == 1,
-                "projection of an inductive without exactly one constructor"
-            );
-            (
-                usize::from(ind.num_params),
-                usize::from(ind.num_indices),
-                ind.all_ctor_names[0],
-            )
-        };
-        ensure!(
-            params.len() == num_params + num_indices,
-            "projection structure type is not fully applied"
-        );
-
-        let struct_v = self.eval(depth, env, structure);
-        let ty = self.const_head_type(ctor_name, ind_levels);
-        self.projection_type(
-            depth,
-            struct_v,
-            ind_name,
-            idx,
-            ty,
-            &params[..num_params],
-            struct_ty_is_prop,
-        )
     }
 
     fn check_uparams(&self, d: &Declar) {
