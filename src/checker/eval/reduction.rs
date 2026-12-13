@@ -28,16 +28,6 @@ enum ForceStep<'a> {
 }
 
 impl<'x> TypeChecker<'x, '_> {
-    pub(crate) fn ctor_shape(&mut self, name: NameId) -> Option<(u16, u16, NameId)> {
-        self.env
-            .get_constructor(name)
-            .map(|c| (c.num_params, c.num_fields, c.inductive_name))
-    }
-
-    pub(crate) fn can_be_struct_memo(&mut self, name: NameId) -> bool {
-        self.env.can_be_struct(name)
-    }
-
     pub(crate) fn do_proj(&mut self, depth: u32, ty_name: NameId, idx: u16, v: V) -> V {
         let v = match self.vals().kind(v) {
             VT::Proof => self.representative(depth, v),
@@ -57,10 +47,10 @@ impl<'x> TypeChecker<'x, '_> {
                 spine,
                 ..
             } => {
-                if let Some((num_params, _, inductive_name)) = self.ctor_shape(ctor_name)
-                    && inductive_name == ty_name
+                if let Some(ctor) = self.env.get_constructor(ctor_name)
+                    && ctor.inductive_name == ty_name
                 {
-                    let np = usize::from(num_params);
+                    let np = usize::from(ctor.num_params);
                     if let Some(Elim::App(field)) =
                         self.vals().spine_get(spine, np + usize::from(idx))
                     {
@@ -561,7 +551,7 @@ impl<'x> TypeChecker<'x, '_> {
         if !self.vals().is_neutral(major) {
             return None;
         }
-        let major_ty = self.value_type(depth, major);
+        let major_ty = self.neutral_type(depth, major);
         let major_ty_f = self.force_all(depth, major_ty);
         let (ty_name, ty_levels, ty_args) = self.vals().as_inductive_app(major_ty_f)?;
         let rec_induct = rec.get_major_induct(&self.ctx)?;
@@ -581,7 +571,7 @@ impl<'x> TypeChecker<'x, '_> {
         for a in ty_args.iter().take(take).copied() {
             new_ctor = self.apply(depth, new_ctor, a);
         }
-        let new_ty = self.value_type(depth, new_ctor);
+        let new_ty = self.neutral_type(depth, new_ctor);
         if !self.conv_types_at(depth, major_ty_f, new_ty) {
             return None;
         }

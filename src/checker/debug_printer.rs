@@ -85,7 +85,7 @@ where
         write!(
             f,
             "{:?}",
-            &self.ctx.debug_print(self.elem_to_print.as_ref().clone())
+            self.ctx.debug_print(self.elem_to_print.as_ref().clone())
         )
     }
 }

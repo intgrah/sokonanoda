@@ -236,12 +236,16 @@ impl TypeChecker<'_, '_> {
 
     #[inline]
     pub(crate) fn mk_lam_hc(&mut self, binder_type: ExprId, body: Closure) -> V {
-        self.tc_cache.vals.mk_lam(binder_type, body)
+        self.tc_cache
+            .vals
+            .mk_lam(binder_type, body, self.ctx.loose(body.body))
     }
 
     #[inline]
     pub(crate) fn mk_pi_hc(&mut self, domain: V, body: Closure) -> V {
-        self.tc_cache.vals.mk_pi(domain, body)
+        self.tc_cache
+            .vals
+            .mk_pi(domain, body, self.ctx.loose(body.body))
     }
 }
 

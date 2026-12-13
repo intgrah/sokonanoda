@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Jeremy Chen
 // SPDX-License-Identifier: Apache-2.0
 
-use super::cache::{ExprCache, Reset, SESSION, SMALL, TcCache};
+use super::cache::{ExprCache, Reset, SMALL, TcCache};
 use super::ptrmap::PtrMap;
 use crate::checker::env::{DeclarMap, Env, EnvLimit};
 use crate::checker::tc::TypeChecker;
@@ -180,19 +180,16 @@ const LEAF_SLOTS: usize = 1 << LEAF_BITS;
 
 pub struct TcCtx<'t> {
     pub(crate) export_file: &'t ExportFile,
-    pub(crate) arena: &'t Bump,
     global: &'t Terms,
     expr_bases: [*const StoredExpr; 2],
     owned: Terms,
     local: bool,
     env_ext: Option<Arc<DeclarMap>>,
     pub(crate) expr_cache: ExprCache,
-    pub(crate) telescopes: PtrMap<(NameId, LevelsId), &'t [Fibre]>,
-    pub(crate) domain_sorts: PtrMap<NameId, (LevelsId, &'t [LevelId])>,
     pub(crate) subst_level_cache: PtrMap<(LevelId, LevelsId, LevelsId), LevelId>,
     pub(crate) leq_cache: PtrMap<(LevelId, LevelId), bool>,
-    checked_closed: Box<[(ExprId, LevelsId)]>,
-    leaf_checked: Box<[(u32, u32)]>,
+    checked_closed: &'t mut [(ExprId, LevelsId)],
+    leaf_checked: &'t mut [(u32, u32)],
     leaf_stamp: u32,
     pub(crate) subst_levels_cache: PtrMap<(LevelsId, LevelsId, LevelsId), LevelsId>,
 }
@@ -215,31 +212,26 @@ impl<'t> TcCtx<'t> {
     }
 
     pub fn new(export_file: &'t ExportFile, arena: &'t Bump) -> Self {
+        let slots = export_file
+            .terms
+            .exprs
+            .items
+            .len()
+            .min(1 << 19)
+            .next_power_of_two();
         Self {
             export_file,
-            arena,
             global: &export_file.terms,
             expr_bases: [export_file.terms.exprs.items.as_ptr(), local_expr_base(&[])],
             owned: Terms::default(),
             local: true,
             env_ext: None,
             expr_cache: ExprCache::new(),
-            telescopes: Reset::with_cap(SESSION),
-            domain_sorts: Reset::with_cap(SMALL),
             subst_level_cache: Reset::with_cap(SMALL),
             leq_cache: Reset::with_cap(SMALL),
-            checked_closed: vec![
-                (ExprId::new(0, true), LevelsId::new(0, false));
-                export_file
-                    .terms
-                    .exprs
-                    .items
-                    .len()
-                    .min(1 << 19)
-                    .next_power_of_two()
-            ]
-            .into_boxed_slice(),
-            leaf_checked: vec![(0, 0); LEAF_SLOTS].into_boxed_slice(),
+            checked_closed: arena
+                .alloc_slice_fill_copy(slots, (ExprId::new(0, true), LevelsId::new(0, false))),
+            leaf_checked: arena.alloc_slice_fill_copy(LEAF_SLOTS, (0, 0)),
             leaf_stamp: 1,
             subst_levels_cache: Reset::with_cap(SMALL),
         }

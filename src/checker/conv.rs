@@ -5,7 +5,8 @@ use crate::checker::cache::Probe;
 use crate::checker::env::{Declar, ReducibilityHint};
 use crate::checker::tc::TypeChecker;
 use crate::checker::value::{
-    ConstKind, E, EMPTY_ENV, Elim, EnvView, Fibre, RigidHead, S, Spine, UnfoldHead, V, VT, Value,
+    ConstKind, E, EMPTY_ENV, Elim, EnvView, Fibre, RigidHead, S, Spine, Type, UnfoldHead, V, VT,
+    Value,
 };
 use crate::term::id::{ExprId, LevelId, NameId};
 
@@ -285,13 +286,9 @@ impl TypeChecker<'_, '_> {
                 _ => return false,
             }
         }
-        let Some(&(last, _, _)) = args.first() else {
-            return true;
-        };
-        let domains = self.telescope(last);
         let mut decided = true;
         for (f, u, v) in args.into_iter().rev() {
-            if self.argument_fibre(depth, f, domains) == Fibre::Proof {
+            if self.argument_fibre(depth, f) == Fibre::Proof {
                 continue;
             }
             if speculative && self.tc_cache.probe == Probe::Unlimited {
@@ -387,92 +384,70 @@ impl TypeChecker<'_, '_> {
             }
             _ => {}
         }
-        self.try_struct_eta(depth, x, y)
-    }
-
-    fn try_struct_eta(&mut self, depth: u32, x: V, y: V) -> bool {
-        let xt = self.value_type_opt(depth, x);
-        let yt = self.value_type_opt(depth, y);
-        let (Some(xt), Some(yt)) = (xt, yt) else {
+        if [x, y]
+            .iter()
+            .any(|&v| !self.vals().is_neutral(v) && self.vals().kind(v) != VT::StrLit)
+        {
+            return false;
+        }
+        let xt = self.neutral_type(depth, x);
+        let ty = self.force_all(depth, xt);
+        let Some((name, levels, params)) = self.vals().as_inductive_app(ty) else {
             return false;
         };
-        for ty in [xt, yt] {
-            let ty_f = self.force_all(depth, ty);
-            if let Value::Rigid {
-                head: RigidHead::Const(ConstKind::Inductive, ind_name, _),
-                ..
-            } = self.val(ty_f)
-                && self.can_be_struct_memo(ind_name)
-            {
-                if !self.unify(depth, xt, yt) {
-                    return false;
-                }
-                return self.is_unit_inductive(ind_name)
-                    || self.try_eta_struct_v(depth, ind_name, x, y)
-                    || self.try_eta_struct_v(depth, ind_name, y, x);
+        let Some(ind) = self.env.get_structure(name) else {
+            return false;
+        };
+        if params.len() != usize::from(ind.num_params) {
+            return false;
+        }
+        let ctor = ind.all_ctor_names[0];
+        let Some(fields) = self.env.get_constructor(ctor).map(|c| c.num_fields) else {
+            return false;
+        };
+        let yt = self.neutral_type(depth, y);
+        if !self.unify(depth, xt, yt) {
+            return false;
+        }
+        let start = params.len();
+        let [left, right] = [x, y].map(|v| {
+            let args = self
+                .vals()
+                .as_ctor_app(v)
+                .filter(|(c, args)| *c == ctor && args.len() == start + usize::from(fields));
+            move |tc: &mut Self, i: u16| match &args {
+                Some((_, args)) => args[start + usize::from(i)],
+                None => tc.do_proj(depth, name, i, v),
             }
+        });
+        let mut ty = Type::Known(self.const_head_type(ctor, levels));
+        for arg in params {
+            let (domain, body) = ty.binder(self, depth);
+            let env = self.env_extend(body.env, arg);
+            ty = self.instantiate(depth, body, env, Some(domain));
         }
-        false
-    }
-
-    fn value_type_opt(&mut self, depth: u32, v: V) -> Option<V> {
-        match self.val(v) {
-            Value::Pi { .. } | Value::Lam { .. } => None,
-            _ => Some(self.value_type(depth, v)),
-        }
-    }
-
-    fn try_eta_struct_v(&mut self, depth: u32, ind_name: NameId, x: V, y: V) -> bool {
-        let Value::Rigid {
-            head: RigidHead::Const(ConstKind::Ctor, yname, _),
-            spine: yspine,
-            ..
-        } = self.val(y)
-        else {
-            return false;
-        };
-        let Some((num_params, num_fields, inductive_name)) = self.ctor_shape(yname) else {
-            return false;
-        };
-        if inductive_name != ind_name {
-            return false;
-        }
-        if self.vals().spine_len(yspine) != u32::from(num_params) + u32::from(num_fields) {
-            return false;
-        }
-        let mut fields = smallvec::SmallVec::<[(V, V); 8]>::new();
-        let mut cur = yspine;
-        for _ in 0..num_fields {
-            let Spine::Snoc {
-                prev,
-                elim: Elim::App(arg),
-            } = self.vals().spine(cur)
-            else {
-                return false;
+        for i in 0..fields {
+            let (domain, body) = ty.binder(self, depth);
+            let d = domain.force(self, depth);
+            let proof = self.is_prop_type(depth, d);
+            let next = i + 1 < fields;
+            let lhs = if proof && (!next || self.ctx.ignores_binder(body.body)) {
+                self.placeholder()
+            } else {
+                left(self, i)
             };
-            fields.push((prev, arg));
-            cur = prev;
-        }
-        let domains = self.telescope(yspine);
-        for (i, (prefix, rhs)) in (0..num_fields).zip(fields.into_iter().rev()) {
-            if self.argument_fibre(depth, prefix, domains) == Fibre::Data {
-                let proj = self.do_proj(depth, ind_name, i, x);
-                if !self.unify(depth, proj, rhs) {
+            if !proof {
+                let rhs = right(self, i);
+                if !self.unify(depth, lhs, rhs) {
                     return false;
                 }
+            }
+            if next {
+                let env = self.env_extend(body.env, lhs);
+                ty = self.instantiate(depth, body, env, Some(domain));
             }
         }
         true
-    }
-
-    fn is_unit_inductive(&self, ind_name: NameId) -> bool {
-        let Some(ind) = self.env.get_structure(ind_name) else {
-            return false;
-        };
-        let Some(ctor) = self.env.get_constructor(ind.all_ctor_names[0]) else {
-            return false;
-        };
-        ctor.num_fields == 0
     }
 
     fn conv_nat(&mut self, depth: u32, x: V, y: V) -> Option<bool> {
@@ -574,7 +549,7 @@ impl TypeChecker<'_, '_> {
                 {
                     return Some(self.ctx.subst_level(level, ind.info.uparams, levels));
                 }
-                let t = self.value_type(depth, ty);
+                let t = self.neutral_type(depth, ty);
                 match self.force_all_val(depth, t) {
                     Value::Sort { level } => Some(level),
                     _ => None,

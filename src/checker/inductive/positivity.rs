@@ -106,7 +106,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         if has_ind_occ(&self.ctx, clo.body, haystack) {
             return true;
         }
-        let nlb = clo.loose;
+        let nlb = self.ctx.loose(clo.body);
         let mask = self.ctx.mask(clo.body);
         for idx in 1..nlb {
             if (mask >> idx.min(63)) & 1 == 0 {

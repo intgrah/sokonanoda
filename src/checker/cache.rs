@@ -3,7 +3,7 @@
 
 use crate::checker::infer::CachedType;
 use crate::checker::ptrmap::{PtrMap, PtrSet};
-use crate::checker::value::{E, LsubId, V, Vals};
+use crate::checker::value::{E, Fibre, LsubId, V, Vals};
 use crate::term::hash::GOLDEN;
 use crate::term::id::{ExprId, LevelId, LevelsId, NameId};
 
@@ -112,6 +112,7 @@ caches! {
         #[cap(SMALL)] rec_rule_cache: PtrMap<(ExprId, LevelsId), V>,
         #[cap(SESSION_SMALL)] const_head_type_cache: PtrMap<(NameId, LevelsId), V>,
         #[cap(SESSION_SMALL)] const_head_value_cache: PtrMap<(NameId, LevelsId), V>,
+        #[keep(Reset::with_cap(SMALL))] binder_fibre: PtrMap<(NameId, LevelsId, u32), Fibre>,
         #[cap(SESSION_SMALL)] conv_cache_pos: PtrSet<(V, V)>,
         #[cap(SESSION_SMALL)] conv_cache_neg: PtrSet<(V, V)>,
         #[session(Probe::Unlimited)] probe: Probe,

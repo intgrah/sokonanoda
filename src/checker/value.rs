@@ -78,7 +78,6 @@ pub struct Closure {
     pub env: E,
     pub ctx: Option<C>,
     pub body: ExprId,
-    pub loose: u16,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -161,6 +160,12 @@ pub enum Elim {
 pub(crate) enum Fibre {
     Proof,
     Data,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Type {
+    Known(V),
+    Delayed(E, ExprId),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -361,6 +366,7 @@ pub(crate) struct Vals {
     table: PtrMap<(u64, u64, u32), V>,
     apps: PtrMap<(V, V), u32>,
     memoized: Vec<V>,
+    types: Vec<Type>,
     envs: Vec<EnvNode>,
     env_slots: Vec<V>,
     env_table: PtrMap<(E, V), E>,
@@ -378,21 +384,19 @@ pub(crate) enum AppEntry {
 }
 
 impl Closure {
-    pub fn mk_eval(env: E, body: ExprId, loose: u16) -> Self {
-        Closure {
+    pub fn mk_eval(env: E, body: ExprId) -> Self {
+        Self {
             env,
             ctx: None,
             body,
-            loose,
         }
     }
 
-    pub fn mk_infer(env: E, ctx: C, body: ExprId, loose: u16) -> Self {
-        Closure {
+    pub fn mk_infer(env: E, ctx: C, body: ExprId) -> Self {
+        Self {
             env,
             ctx: Some(ctx),
             body,
-            loose,
         }
     }
 }
@@ -405,6 +409,7 @@ impl Vals {
             table: Reset::with_cap(SESSION),
             apps: Reset::with_cap(SESSION),
             memoized: Vec::new(),
+            types: Vec::new(),
             envs: Vec::new(),
             env_slots: Vec::new(),
             env_table: Reset::with_cap(SESSION),
@@ -423,6 +428,7 @@ impl Vals {
         self.table.reset_shrink();
         self.apps.reset_shrink();
         self.memoized.clear();
+        self.types.clear();
         self.envs.clear();
         self.env_slots.clear();
         self.env_table.reset_shrink();
@@ -440,6 +446,7 @@ impl Vals {
     }
 
     pub(crate) fn clear_memos(&mut self) {
+        self.types.clear();
         for v in self.memoized.drain(..) {
             let n = at_mut(&mut self.nodes, v.index());
             n.step = 0;
@@ -460,6 +467,7 @@ impl Vals {
 
     pub(crate) fn reset(&mut self, keep: usize) {
         let held = self.nodes.capacity() * size_of::<VNode>()
+            + self.types.capacity() * size_of::<Type>()
             + self.keys.capacity() * size_of::<u64>()
             + self.envs.capacity() * size_of::<EnvNode>()
             + self.env_slots.capacity() * size_of::<V>()
@@ -474,6 +482,7 @@ impl Vals {
 
     pub(crate) fn used_bytes(&self) -> usize {
         self.nodes.len() * size_of::<VNode>()
+            + self.types.len() * size_of::<Type>()
             + self.keys.len() * size_of::<u64>()
             + self.envs.len() * size_of::<EnvNode>()
             + self.env_slots.len() * size_of::<V>()
@@ -512,12 +521,7 @@ impl Vals {
             },
             VT::Lam => Value::Lam {
                 binder_type: ExprId::from_raw(n.b),
-                body: Closure {
-                    env: EnvId(n.a),
-                    ctx: None,
-                    body: ExprId::from_raw(n.c),
-                    loose: n.loose,
-                },
+                body: Closure::mk_eval(EnvId(n.a), ExprId::from_raw(n.c)),
             },
             VT::Pi => Value::Pi {
                 domain: VId(n.a),
@@ -525,7 +529,6 @@ impl Vals {
                     env: EnvId(n.b),
                     ctx: n.d.checked_sub(1).map(CtxId),
                     body: ExprId::from_raw(n.c),
-                    loose: n.loose,
                 },
             },
             VT::BVar => {
@@ -590,6 +593,16 @@ impl Vals {
     }
 
     #[inline(always)]
+    pub(crate) fn constant_spine(&self, v: V) -> Option<(NameId, LevelsId, u32)> {
+        let n = self.node(v);
+        if n.flags & SPINE_PROJ != 0 || !matches!(n.kind, VT::Unfold | VT::Const(_)) {
+            return None;
+        }
+        let h = self.node(spine_head(v, n));
+        Some((NameId::from_raw(h.a), LevelsId::from_raw(h.b), spine_len(n)))
+    }
+
+    #[inline(always)]
     pub(crate) fn head_name(&self, v: V) -> NameId {
         let n = self.node(v);
         debug_assert!(matches!(n.kind, VT::Const(_) | VT::Unfold));
@@ -629,9 +642,11 @@ impl Vals {
     }
 
     #[inline(always)]
-    pub(crate) fn ty(&self, v: V) -> Option<V> {
-        let t = self.node(v).ty;
-        (t != 0).then_some(VId(t))
+    pub(crate) fn ty(&self, v: V) -> Option<Type> {
+        self.node(v)
+            .ty
+            .checked_sub(1)
+            .map(|i| self.types[i as usize])
     }
 
     #[inline(always)]
@@ -650,8 +665,9 @@ impl Vals {
         };
     }
 
-    pub(crate) fn set_ty(&mut self, v: V, r: V) {
-        self.memo_node(v).ty = r.0;
+    pub(crate) fn set_ty(&mut self, v: V, ty: Type) {
+        self.types.push(ty);
+        self.memo_node(v).ty = next_id(self.types.len());
     }
 
     #[inline(always)]
@@ -719,12 +735,12 @@ impl Vals {
                 }
                 Value::Rigid { head, .. } => self.head_key(head),
                 Value::Lam { binder_type, body } => {
-                    let (b, c) = self.closure_key(&body);
+                    let (b, c) = self.closure_key(&body, n.loose);
                     let h = kmix(KeyTag::Lam.u64(), u64::from(binder_type.raw()));
                     (kmix(h, b), c)
                 }
                 Value::Pi { domain, body } => {
-                    let (b, c) = self.closure_key(&body);
+                    let (b, c) = self.closure_key(&body, n.loose);
                     let d = self.digest(domain);
                     (
                         kmix(kmix(KeyTag::Pi.u64(), d), b),
@@ -761,8 +777,8 @@ impl Vals {
         (d, closed)
     }
 
-    fn closure_key(&mut self, clo: &Closure) -> (u64, bool) {
-        let (e, c) = self.env_slots_key(clo.env, clo.loose.saturating_sub(1));
+    fn closure_key(&mut self, clo: &Closure, loose: u16) -> (u64, bool) {
+        let (e, c) = self.env_slots_key(clo.env, loose.saturating_sub(1));
         (kmix(u64::from(clo.body.raw()), e), c && clo.ctx.is_none())
     }
 
@@ -1058,11 +1074,11 @@ impl Vals {
         })
     }
 
-    pub(crate) fn mk_lam(&mut self, binder_type: ExprId, body: Closure) -> V {
+    pub(crate) fn mk_lam(&mut self, binder_type: ExprId, body: Closure, loose: u16) -> V {
         debug_assert!(body.ctx.is_none());
         self.intern(VNode {
             kind: VT::Lam,
-            loose: body.loose,
+            loose,
             a: body.env.0,
             b: binder_type.raw(),
             c: body.body.raw(),
@@ -1070,10 +1086,10 @@ impl Vals {
         })
     }
 
-    pub(crate) fn mk_pi(&mut self, domain: V, body: Closure) -> V {
+    pub(crate) fn mk_pi(&mut self, domain: V, body: Closure, loose: u16) -> V {
         self.intern(VNode {
             kind: VT::Pi,
-            loose: body.loose,
+            loose,
             a: domain.0,
             b: body.env.0,
             c: body.body.raw(),

@@ -4,7 +4,7 @@
 use crate::checker::env::Declar;
 use crate::checker::tc::{InferFlag, TypeChecker};
 use crate::checker::value::{
-    C, Closure, ConstKind, E, EMPTY_CTX, EMPTY_ENV, RigidHead, V, Vals, Value,
+    C, Closure, ConstKind, E, EMPTY_CTX, EMPTY_ENV, RigidHead, Type, V, Vals, Value,
 };
 use crate::outcome::{ensure, reject};
 use crate::term::expr::{Expr, StoredExpr};
@@ -62,7 +62,7 @@ impl TypeChecker<'_, '_> {
         self.ensure_sort_v(depth, t)
     }
 
-    fn lit_inductive_type(&mut self, n: Option<NameId>) -> V {
+    pub(super) fn lit_inductive_type(&mut self, n: Option<NameId>) -> V {
         let name = n.expect("infer: literal type name missing");
         let levels = self.ctx.alloc_levels(&[]);
         self.mk_head_hc(RigidHead::Const(ConstKind::Inductive, name, levels))
@@ -177,10 +177,9 @@ impl TypeChecker<'_, '_> {
                 let clo = if let Some(ty) = body_ty.filter(|&t| atomic_closed_type(self.vals(), t))
                 {
                     let codomain = self.quote(0, ty);
-                    Closure::mk_eval(EMPTY_ENV, codomain, 0)
+                    Closure::mk_eval(EMPTY_ENV, codomain)
                 } else {
-                    let body_loose = self.ctx.loose(body);
-                    Closure::mk_infer(self.key_env(env, e), ctx, body, body_loose)
+                    Closure::mk_infer(self.key_env(env, e), ctx, body)
                 };
                 self.mk_pi_hc(dom, clo)
             }
@@ -202,12 +201,15 @@ impl TypeChecker<'_, '_> {
                 ..
             } => {
                 let dom = self.eval(depth, env, binder_type);
-                if flag == Check {
+                let val_ty = if flag == Check {
                     self.infer_sort_of_v(flag, depth, env, ctx, binder_type);
-                    let val_ty = self.infer_value(flag, depth, env, ctx, val);
-                    ensure!(self.conv_types_at(depth, dom, val_ty), "let def_eq failed");
-                }
-                let env2 = self.bind_argument(depth, env, body, env, val, Some(dom));
+                    let ty = self.infer_value(flag, depth, env, ctx, val);
+                    ensure!(self.conv_types_at(depth, dom, ty), "let def_eq failed");
+                    Some(ty)
+                } else {
+                    None
+                };
+                let env2 = self.bind_argument(depth, env, body, env, val, val_ty);
                 let ctx2 = self.ctx_extend(ctx, dom);
                 self.infer_value(flag, depth, env2, ctx2, body)
             }
@@ -240,60 +242,24 @@ impl TypeChecker<'_, '_> {
     #[inline(never)]
     fn infer_app_v(&mut self, flag: InferFlag, depth: u32, env: E, ctx: C, e: ExprId) -> V {
         let (head, rev_args) = self.ctx.peel_apps(e);
-        let mut fty = self.infer_value(flag, depth, env, ctx, head);
-        let mut telescope: Option<(E, ExprId)> = None;
+        let mut ty = Type::Known(self.infer_value(flag, depth, env, ctx, head));
         for &arg in rev_args.iter().rev() {
-            if let Some((tenv, t)) = telescope
-                && let Pi { binder_type, body } = self.ctx.ex(t)
-            {
-                let domain = if flag == Check {
-                    let arg_ty = self.infer_value(flag, depth, env, ctx, arg);
-                    let domain = self.eval(depth, tenv, binder_type);
-                    ensure!(
-                        self.conv_types_at(depth, domain, arg_ty),
-                        "app arg def_eq failed"
-                    );
-                    Some(domain)
-                } else {
-                    None
-                };
-                telescope = Some((
-                    self.bind_argument(depth, tenv, body, env, arg, domain),
-                    body,
-                ));
-                continue;
-            }
-            if let Some((tenv, t)) = telescope.take() {
-                fty = self.eval(depth, tenv, t);
-            }
-            let fty_f = self.force_all(depth, fty);
-            let Value::Pi { domain, body, .. } = self.val(fty_f) else {
-                reject!("expected a pi type")
-            };
-            if flag == Check {
-                let arg_ty = self.infer_value(flag, depth, env, ctx, arg);
+            let (domain, body) = ty.binder(self, depth);
+            let arg_ty = if flag == Check {
+                let actual = self.infer_value(flag, depth, env, ctx, arg);
+                let expected = domain.force(self, depth);
                 ensure!(
-                    self.conv_types_at(depth, domain, arg_ty),
+                    self.conv_types_at(depth, expected, actual),
                     "app arg def_eq failed"
                 );
-            }
-            if body.ctx.is_some() {
-                if self.ctx.ignores_binder(body.body) {
-                    fty = self.apply_closure(depth, body, domain, Some(domain));
-                } else {
-                    let av = self.eval_typed(depth, env, arg, domain);
-                    fty = self.apply_closure(depth, body, av, Some(domain));
-                }
+                Some(actual)
             } else {
-                let next_env =
-                    self.bind_argument(depth, body.env, body.body, env, arg, Some(domain));
-                telescope = Some((next_env, body.body));
-            }
+                None
+            };
+            let env = self.bind_argument(depth, body.env, body.body, env, arg, arg_ty);
+            ty = self.instantiate(depth, body, env, Some(domain));
         }
-        if let Some((tenv, t)) = telescope {
-            fty = self.eval(depth, tenv, t);
-        }
-        fty
+        ty.force(self, depth)
     }
 
     fn infer_proj_v(

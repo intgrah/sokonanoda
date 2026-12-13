@@ -253,10 +253,6 @@ impl<'x> Env<'x> {
             .or_else(|| self.get_old_declar(n))
     }
 
-    pub fn has_temp_ext(&self) -> bool {
-        self.temp_declars.is_some() || self.derived_declars.is_some()
-    }
-
     pub(crate) fn with_env_ext(mut self, env_ext: Option<Arc<DeclarMap>>) -> Self {
         self.derived_declars = env_ext;
         self
@@ -298,14 +294,6 @@ impl<'x> Env<'x> {
             Some(Declar::Constructor(c)) => Some(c),
             _ => None,
         }
-    }
-
-    /// Returns `true` iff the inductive type declaration associated with `n` has the
-    /// characteristics required of a structure. The requirements to be a structure are
-    /// (1) the inductive declaration is not recursive, (2) the declaration has only one
-    /// constructor, and (3) the type is declared with no indices.
-    pub(crate) fn can_be_struct(&self, n: NameId) -> bool {
-        self.get_structure(n).is_some()
     }
 
     pub(crate) fn get_structure(&self, n: NameId) -> Option<&InductiveData> {
