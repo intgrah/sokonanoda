@@ -23,7 +23,7 @@ enum Eliminator<'a> {
 
 enum ForceStep<'a> {
     Reduced(V),
-    Descend(V, Eliminator<'a>),
+    Descend(V, Eliminator<'a>, SpineArgs),
     Done,
 }
 
@@ -37,7 +37,7 @@ impl<'x> TypeChecker<'x, '_> {
                     .get_inductive(ty_name)
                     .is_some_and(|ind| ind.is_data) =>
             {
-                self.whnf_head(depth, v)
+                self.force_all(depth, v)
             }
             _ => v,
         };
@@ -141,14 +141,18 @@ impl<'x> TypeChecker<'x, '_> {
     }
 
     #[inline(always)]
-    pub(crate) fn force_all(&mut self, depth: u32, v: V) -> V {
-        if !matches!(
-            self.vals().kind(v),
-            VT::Proof | VT::Unfold | VT::Const(ConstKind::Recursor | ConstKind::Quot)
-        ) {
-            return v;
+    fn known_whnf(&self, v: V) -> Option<V> {
+        match self.vals().kind(v) {
+            VT::Proof | VT::Unfold | VT::Const(ConstKind::Recursor | ConstKind::Quot) => {
+                self.vals().whnf(v)
+            }
+            _ => Some(v),
         }
-        if let Some(w) = self.vals().whnf(v) {
+    }
+
+    #[inline(always)]
+    pub(crate) fn force_all(&mut self, depth: u32, v: V) -> V {
+        if let Some(w) = self.known_whnf(v) {
             return w;
         }
         let w = self.force_reducible(depth, v);
@@ -169,43 +173,44 @@ impl<'x> TypeChecker<'x, '_> {
         }
         let mut cur = v;
         let mut steps = 0u32;
-        let mut waiting = Vec::new();
-        let result = 'done: loop {
-            let head = self.strip_head(depth, cur);
-            steps += u32::from(cur != head);
-            cur = head;
-            match self.iota_step(depth, cur, true) {
+        let mut waiting = smallvec::SmallVec::<[_; 2]>::new();
+        let result = 'reduce: loop {
+            let step = match self.vals().kind(cur) {
+                VT::Proof => ForceStep::Reduced(self.representative(depth, cur)),
+                VT::Unfold => {
+                    let next = self.unfold_value(depth, cur);
+                    if next == cur {
+                        ForceStep::Done
+                    } else {
+                        ForceStep::Reduced(next)
+                    }
+                }
+                VT::Const(ConstKind::Recursor | ConstKind::Quot) => self.iota_step(depth, cur),
+                _ => ForceStep::Done,
+            };
+            match step {
                 ForceStep::Reduced(next) => {
                     steps += 1;
                     cur = next;
                     continue;
                 }
-                ForceStep::Descend(major, rule) => {
-                    waiting.push((cur, rule));
+                ForceStep::Descend(major, rule, args) => {
+                    waiting.push((cur, rule, args, major));
                     cur = major;
                     continue;
                 }
                 ForceStep::Done => {}
             }
-            loop {
-                match waiting.pop() {
-                    None => break 'done cur,
-                    Some((rec_val, rule)) => {
-                        let args = self
-                            .vals()
-                            .spine_apps(rec_val)
-                            .expect("suspended eliminator has an application spine");
-                        if let Some(res) = self.fire(depth, rule, &args, cur) {
-                            self.vals_mut().set_step(rec_val, res);
-                            steps += 1;
-                            cur = res;
-                            break;
-                        }
-                        self.vals_mut().set_step(rec_val, rec_val);
-                        cur = rec_val;
-                    }
+            while let Some((rec_val, rule, args, major)) = waiting.pop() {
+                self.vals_mut().set_whnf(major, cur);
+                if let Some(next) = self.fire(depth, rec_val, rule, &args, cur) {
+                    steps += 1;
+                    cur = next;
+                    continue 'reduce;
                 }
+                cur = rec_val;
             }
+            break cur;
         };
         self.note_whnf(depth, v, result, steps);
         result
@@ -235,20 +240,16 @@ impl<'x> TypeChecker<'x, '_> {
         }
     }
 
-    fn fire(&mut self, depth: u32, rule: Eliminator<'x>, args: &[V], major: V) -> Option<V> {
-        match rule {
+    fn fire(&mut self, depth: u32, v: V, rule: Eliminator<'x>, args: &[V], major: V) -> Option<V> {
+        let result = match rule {
             Eliminator::Rec(rec, levels) => self.fire_recursor(depth, rec, levels, args, major),
             Eliminator::Quot(idx) => self.fire_quot(depth, idx, args, major),
-        }
+        };
+        self.vals_mut().set_step(v, result.unwrap_or(v));
+        result
     }
 
-    fn iota_step(&mut self, depth: u32, v: V, suspend: bool) -> ForceStep<'x> {
-        if !matches!(
-            self.vals().kind(v),
-            VT::Const(ConstKind::Recursor | ConstKind::Quot)
-        ) {
-            return ForceStep::Done;
-        }
+    fn iota_step(&mut self, depth: u32, v: V) -> ForceStep<'x> {
         match self.vals().step(v) {
             Some(c) if c == v => return ForceStep::Done,
             Some(c) => return ForceStep::Reduced(c),
@@ -277,21 +278,11 @@ impl<'x> TypeChecker<'x, '_> {
             self.vals_mut().set_step(v, r);
             return ForceStep::Reduced(r);
         }
-        let major = if suspend {
-            let major = self.strip_head(depth, raw);
-            if self.eliminator(major).is_some() {
-                return ForceStep::Descend(major, rule);
-            }
-            major
-        } else {
-            match rule {
-                Eliminator::Rec(..) => self.whnf_head(depth, raw),
-                Eliminator::Quot(_) => self.force_all(depth, raw),
-            }
+        let Some(major) = self.known_whnf(raw) else {
+            return ForceStep::Descend(raw, rule, args);
         };
-        let result = self.fire(depth, rule, &args, major);
-        self.vals_mut().set_step(v, result.unwrap_or(v));
-        result.map_or(ForceStep::Done, ForceStep::Reduced)
+        self.fire(depth, v, rule, &args, major)
+            .map_or(ForceStep::Done, ForceStep::Reduced)
     }
 
     fn reduce_projected(&mut self, depth: u32, mut v: V) -> Option<V> {
@@ -311,23 +302,6 @@ impl<'x> TypeChecker<'x, '_> {
             };
         }
         Some(cur)
-    }
-
-    fn strip_head(&mut self, depth: u32, v: V) -> V {
-        let mut cur = v;
-        loop {
-            match self.val(cur) {
-                Value::Proof { .. } => cur = self.representative(depth, cur),
-                Value::Unfold { .. } => {
-                    let next = self.unfold_value(depth, cur);
-                    if next == cur {
-                        return cur;
-                    }
-                    cur = next;
-                }
-                _ => return cur,
-            }
-        }
     }
 
     pub(crate) fn unfold_value(&mut self, depth: u32, v: V) -> V {
@@ -432,10 +406,13 @@ impl<'x> TypeChecker<'x, '_> {
     }
 
     pub(crate) fn iota_value(&mut self, depth: u32, v: V) -> Option<V> {
-        match self.iota_step(depth, v, false) {
+        match self.iota_step(depth, v) {
             ForceStep::Reduced(r) => Some(r),
             ForceStep::Done => None,
-            ForceStep::Descend(..) => unreachable!(),
+            ForceStep::Descend(major, rule, args) => {
+                let major = self.force_all(depth, major);
+                self.fire(depth, v, rule, &args, major)
+            }
         }
     }
 
@@ -590,7 +567,7 @@ impl<'x> TypeChecker<'x, '_> {
         let ctor_expr = self.ctx.str_lit_to_constructor(s)?;
         let empty = EMPTY_ENV;
         let v = self.eval(depth, empty, ctor_expr);
-        Some(self.whnf_head(depth, v))
+        Some(self.force_all(depth, v))
     }
 
     fn nat_lit_to_ctor_val(&mut self, depth: u32, n: BigId) -> Option<V> {

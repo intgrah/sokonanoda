@@ -610,49 +610,6 @@ impl TypeChecker<'_, '_> {
         ty
     }
 
-    pub(crate) fn whnf_head(&mut self, depth: u32, v: V) -> V {
-        if let Some(w) = self.vals().whnf(v) {
-            return w;
-        }
-        let w = self.whnf_head_uncached(depth, v);
-        self.vals_mut().set_whnf(v, w);
-        w
-    }
-
-    fn whnf_head_uncached(&mut self, depth: u32, v: V) -> V {
-        if let Some(r) = self.store_lookup(depth, v) {
-            return r;
-        }
-        let mut cur = v;
-        let mut steps = 0u32;
-        let result = loop {
-            match self.val(cur) {
-                Value::Proof { .. } => cur = self.representative(depth, cur),
-                Value::Unfold { .. } => {
-                    let next = self.unfold_value(depth, cur);
-                    if next == cur {
-                        break cur;
-                    }
-                    steps += 1;
-                    cur = next;
-                }
-                Value::Rigid {
-                    head: RigidHead::Const(ConstKind::Recursor | ConstKind::Quot, ..),
-                    ..
-                } => match self.iota_value(depth, cur) {
-                    Some(next) => {
-                        steps += 1;
-                        cur = next;
-                    }
-                    None => break cur,
-                },
-                _ => break cur,
-            }
-        };
-        self.note_whnf(depth, v, result, steps);
-        result
-    }
-
     pub(crate) fn nat_red_defer(&self, name: NameId, args: &[V]) -> bool {
         use crate::term::name::NatRed::{Add, Mul, Pow, Sub};
         let structural_on_second = matches!(
