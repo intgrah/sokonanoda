@@ -489,18 +489,6 @@ mod tests {
     }
 
     #[test]
-    fn succ_max_self() -> Result<(), Box<dyn Error>> {
-        test_ctx(|ctx| {
-            let z = ctx.zero();
-            let s = ctx.succ(z);
-            let ss = ctx.succ(s);
-            let m = ctx.max(s, s);
-            let sm = ctx.succ(m);
-            assert!(ctx.eq_antisymm(ss, sm));
-        })
-    }
-
-    #[test]
     fn eq_antisymm_many_max_self() -> Result<(), Box<dyn Error>> {
         // [2] == [max(1, 1) + 1]
         test_ctx(|ctx| {
