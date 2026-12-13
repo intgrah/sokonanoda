@@ -43,11 +43,11 @@ impl TypeChecker<'_, '_> {
 
     #[inline]
     pub(crate) fn conv_types_at(&mut self, depth: u32, a: V, b: V) -> bool {
-        a == b || self.unbudgeted(|s| s.unify_general::<true>(depth, a, b))
+        a == b || self.unbudgeted(|s| s.unify_general(depth, a, b))
     }
 
     pub(crate) fn def_eq_at(&mut self, depth: u32, vx: V, vy: V) -> bool {
-        self.unbudgeted(|s| s.try_proof_irrel_at(depth, vx, vy) || s.unify::<true>(depth, vx, vy))
+        self.unbudgeted(|s| s.try_proof_irrel_at(depth, vx, vy) || s.unify(depth, vx, vy))
     }
 
     #[inline]
@@ -75,22 +75,22 @@ impl TypeChecker<'_, '_> {
     }
 
     #[inline]
-    fn unify<const RIGID: bool>(&mut self, depth: u32, x: V, y: V) -> bool {
+    fn unify(&mut self, depth: u32, x: V, y: V) -> bool {
         if x == y {
             return true;
         }
-        self.unify_general::<RIGID>(depth, x, y)
+        self.unify_general(depth, x, y)
     }
 
     #[inline]
-    fn unify_general<const RIGID: bool>(&mut self, depth: u32, x: V, y: V) -> bool {
+    fn unify_general(&mut self, depth: u32, x: V, y: V) -> bool {
         let (kx, ky) = (self.vals().kind(x), self.vals().kind(y));
         let neg_eligible = kx != VT::Lam && ky != VT::Lam;
         let cache_key = if x < y { (x, y) } else { (y, x) };
         if self.tc_cache.conv_cache_pos.contains(&cache_key) {
             return true;
         }
-        if RIGID && neg_eligible {
+        if neg_eligible {
             if self.tc_cache.conv_cache_neg.contains(&cache_key) {
                 return false;
             }
@@ -102,12 +102,12 @@ impl TypeChecker<'_, '_> {
             }
         }
         let outer = std::mem::replace(&mut self.tc_cache.probe_exhausted, false);
-        let result = self.unify_no_cache::<RIGID>(depth, x, y);
+        let result = self.unify_no_cache(depth, x, y);
         let truncated = self.tc_cache.probe_exhausted;
         self.tc_cache.probe_exhausted = outer | truncated;
         if result {
             self.tc_cache.conv_cache_pos.insert(cache_key);
-        } else if RIGID && neg_eligible {
+        } else if neg_eligible {
             if truncated {
                 self.tc_cache.conv_cache_neg_probe.insert(cache_key);
             } else {
@@ -119,7 +119,7 @@ impl TypeChecker<'_, '_> {
 
     const PROBE_CAP: u32 = 2048;
 
-    fn unify_no_cache<const RIGID: bool>(&mut self, depth: u32, x: V, y: V) -> bool {
+    fn unify_no_cache(&mut self, depth: u32, x: V, y: V) -> bool {
         if self.tc_cache.probe_depth > 0 {
             if self.tc_cache.probe_budget == 0 {
                 self.tc_cache.probe_exhausted = true;
@@ -128,16 +128,16 @@ impl TypeChecker<'_, '_> {
             self.tc_cache.probe_budget -= 1;
         }
         let (t, t2) = (x, y);
-        if let Some(r) = self.conv_nat::<RIGID>(depth, t, t2) {
+        if let Some(r) = self.conv_nat(depth, t, t2) {
             return r;
         }
-        if self.unify_direct::<RIGID>(depth, t, t2) {
+        if self.unify_direct(depth, t, t2) {
             return true;
         }
-        self.unify_cold::<RIGID>(depth, t, t2)
+        self.unify_cold(depth, t, t2)
     }
 
-    fn unify_direct<const RIGID: bool>(&mut self, depth: u32, t: V, t2: V) -> bool {
+    fn unify_direct(&mut self, depth: u32, t: V, t2: V) -> bool {
         match (self.val(t), self.val(t2)) {
             (Value::Sort { level: lx, .. }, Value::Sort { level: ly, .. }) => {
                 self.ctx.eq_antisymm(lx, ly)
@@ -156,9 +156,7 @@ impl TypeChecker<'_, '_> {
                     spine: sy,
                     ..
                 },
-            ) if rigid_head_eq(hx, hy) => {
-                self.unify_spine::<RIGID>(depth, sx, sy, Sig::ALL_RELEVANT, 0)
-            }
+            ) if rigid_head_eq(hx, hy) => self.unify_spine(depth, sx, sy, Sig::ALL_RELEVANT, 0),
 
             (
                 Value::Rigid {
@@ -173,7 +171,7 @@ impl TypeChecker<'_, '_> {
                 },
             ) if nx == ny && self.ctx.eq_antisymm_many(lx, ly) => {
                 let (sig, limit) = self.head_spine_sig(nx, lx, sx, sy);
-                self.unify_spine::<RIGID>(depth, sx, sy, sig, limit)
+                self.unify_spine(depth, sx, sy, sig, limit)
             }
             (
                 Value::Rigid {
@@ -188,7 +186,7 @@ impl TypeChecker<'_, '_> {
                 },
             ) if nx == ny && self.ctx.eq_antisymm_many(lx, ly) => {
                 let (sig, limit) = self.head_spine_sig(nx, lx, sx, sy);
-                self.unify_spine::<RIGID>(depth, sx, sy, sig, limit)
+                self.unify_spine(depth, sx, sy, sig, limit)
             }
             (
                 Value::Rigid {
@@ -203,7 +201,7 @@ impl TypeChecker<'_, '_> {
                 },
             ) if nx == ny && self.ctx.eq_antisymm_many(lx, ly) => {
                 let (sig, limit) = self.head_spine_sig(nx, lx, sx, sy);
-                self.unify_spine::<RIGID>(depth, sx, sy, sig, limit)
+                self.unify_spine(depth, sx, sy, sig, limit)
             }
 
             (
@@ -232,7 +230,7 @@ impl TypeChecker<'_, '_> {
             ) => {
                 let (nx, ny, lx, ly) = (nx, ny, lx, ly);
                 let heads_match = nx == ny && self.ctx.eq_antisymm_many(lx, ly);
-                self.unify_iota::<RIGID>(depth, t, t2, heads_match, nx, lx, sx, sy)
+                self.unify_iota(depth, t, t2, heads_match, nx, lx, sx, sy)
             }
 
             (
@@ -254,13 +252,13 @@ impl TypeChecker<'_, '_> {
                 {
                     return true;
                 }
-                if !self.unify::<RIGID>(depth, dx, dy) {
+                if !self.unify(depth, dx, dy) {
                     return false;
                 }
                 let fresh = self.mk_bvar_hc(depth, dx);
                 let vx = self.apply_closure(depth + 1, bx, fresh, Some(dx));
                 let vy = self.apply_closure(depth + 1, by, fresh, Some(dx));
-                self.unify::<RIGID>(depth + 1, vx, vy)
+                self.unify(depth + 1, vx, vy)
             }
 
             (Value::Lam { body: bx, .. }, Value::Lam { body: by, .. }) => {
@@ -269,13 +267,13 @@ impl TypeChecker<'_, '_> {
                 if bx.body == by.body && dx == dy && self.envs_ptr_equal(bx.env, by.env) {
                     return true;
                 }
-                if !self.unify::<RIGID>(depth, dx, dy) {
+                if !self.unify(depth, dx, dy) {
                     return false;
                 }
                 let fresh = self.mk_bvar_hc(depth, dx);
                 let vx = self.apply_closure(depth + 1, bx, fresh, None);
                 let vy = self.apply_closure(depth + 1, by, fresh, None);
-                self.unify::<RIGID>(depth + 1, vx, vy)
+                self.unify(depth + 1, vx, vy)
             }
 
             (
@@ -304,57 +302,51 @@ impl TypeChecker<'_, '_> {
                 } else {
                     (Sig::ALL_RELEVANT, 0)
                 };
-                if RIGID {
-                    if heads_match && self.spine_probe(depth, sx, sy, sig, limit) {
-                        return true;
+                if heads_match && self.spine_probe(depth, sx, sy, sig, limit) {
+                    return true;
+                }
+                if self.try_proof_irrel_at(depth, t, t2) {
+                    return true;
+                }
+                if heads_match {
+                    return self.unfold_pair(depth, t, t2);
+                }
+                let lh = self.unfold_hint(nx);
+                let rh = self.unfold_hint(ny);
+                if lh.is_lt(rh) {
+                    let v2 = self.unfold_value_for_conv(depth, t2, t, false);
+                    if v2 != t2 {
+                        return self.unify(depth, t, v2);
                     }
-                    if self.try_proof_irrel_at(depth, t, t2) {
-                        return true;
+                    let v1 = self.unfold_value_for_conv(depth, t, t2, false);
+                    if v1 != t {
+                        return self.unify(depth, v1, t2);
                     }
-                    if heads_match {
-                        return self.unfold_pair(depth, t, t2);
+                    let f2 = self.unfold_value_for_conv(depth, t2, t, true);
+                    if f2 == t2 {
+                        return false;
                     }
-                    let lh = self.unfold_hint(nx);
-                    let rh = self.unfold_hint(ny);
-                    if lh.is_lt(rh) {
-                        let v2 = self.unfold_value_for_conv(depth, t2, t, false);
-                        if v2 != t2 {
-                            return self.unify::<true>(depth, t, v2);
-                        }
-                        let v1 = self.unfold_value_for_conv(depth, t, t2, false);
-                        if v1 != t {
-                            return self.unify::<true>(depth, v1, t2);
-                        }
-                        let f2 = self.unfold_value_for_conv(depth, t2, t, true);
-                        if f2 == t2 {
-                            return false;
-                        }
-                        self.unify::<true>(depth, t, f2)
-                    } else if rh.is_lt(lh) {
-                        let v1 = self.unfold_value_for_conv(depth, t, t2, false);
-                        if v1 != t {
-                            return self.unify::<true>(depth, v1, t2);
-                        }
-                        let v2 = self.unfold_value_for_conv(depth, t2, t, false);
-                        if v2 != t2 {
-                            return self.unify::<true>(depth, t, v2);
-                        }
-                        let f1 = self.unfold_value_for_conv(depth, t, t2, true);
-                        if f1 == t {
-                            return false;
-                        }
-                        self.unify::<true>(depth, f1, t2)
-                    } else {
-                        self.unfold_pair(depth, t, t2)
+                    self.unify(depth, t, f2)
+                } else if rh.is_lt(lh) {
+                    let v1 = self.unfold_value_for_conv(depth, t, t2, false);
+                    if v1 != t {
+                        return self.unify(depth, v1, t2);
                     }
-                } else if heads_match {
-                    self.unify_spine::<false>(depth, sx, sy, sig, limit)
+                    let v2 = self.unfold_value_for_conv(depth, t2, t, false);
+                    if v2 != t2 {
+                        return self.unify(depth, t, v2);
+                    }
+                    let f1 = self.unfold_value_for_conv(depth, t, t2, true);
+                    if f1 == t {
+                        return false;
+                    }
+                    self.unify(depth, f1, t2)
                 } else {
-                    false
+                    self.unfold_pair(depth, t, t2)
                 }
             }
 
-            (Value::Unfold { .. }, _) if RIGID => {
+            (Value::Unfold { .. }, _) => {
                 if self.try_proof_irrel_at(depth, t, t2) {
                     return true;
                 }
@@ -364,11 +356,11 @@ impl TypeChecker<'_, '_> {
                     if f1 == t {
                         return false;
                     }
-                    return self.unify::<true>(depth, f1, t2);
+                    return self.unify(depth, f1, t2);
                 }
-                self.unify::<true>(depth, v1, t2)
+                self.unify(depth, v1, t2)
             }
-            (_, Value::Unfold { .. }) if RIGID => {
+            (_, Value::Unfold { .. }) => {
                 if self.try_proof_irrel_at(depth, t, t2) {
                     return true;
                 }
@@ -378,9 +370,9 @@ impl TypeChecker<'_, '_> {
                     if f2 == t2 {
                         return false;
                     }
-                    return self.unify::<true>(depth, t, f2);
+                    return self.unify(depth, t, f2);
                 }
-                self.unify::<true>(depth, t, v2)
+                self.unify(depth, t, v2)
             }
 
             (
@@ -389,23 +381,17 @@ impl TypeChecker<'_, '_> {
                     ..
                 },
                 _,
-            ) if RIGID => {
+            ) => {
                 if self.try_proof_irrel_at(depth, t, t2) {
                     return true;
                 }
                 if let Some(v1) = self.iota_value(depth, t) {
-                    return self.unify::<true>(depth, v1, t2);
+                    return self.unify(depth, v1, t2);
                 }
                 if matches!(self.vals().kind(t2), VT::Recursor | VT::QuotConst)
                     && let Some(v2) = self.iota_value(depth, t2)
                 {
-                    return self.unify::<true>(depth, t, v2);
-                }
-                if self.vals().kind(t2) == VT::Unfold {
-                    let v2 = self.unfold_value_for_conv(depth, t2, t, true);
-                    if v2 != t2 {
-                        return self.unify::<true>(depth, t, v2);
-                    }
+                    return self.unify(depth, t, v2);
                 }
                 false
             }
@@ -415,18 +401,12 @@ impl TypeChecker<'_, '_> {
                     head: RigidHead::Recursor(..) | RigidHead::QuotConst(..),
                     ..
                 },
-            ) if RIGID => {
+            ) => {
                 if self.try_proof_irrel_at(depth, t, t2) {
                     return true;
                 }
                 if let Some(v2) = self.iota_value(depth, t2) {
-                    return self.unify::<true>(depth, t, v2);
-                }
-                if self.vals().kind(t) == VT::Unfold {
-                    let v1 = self.unfold_value_for_conv(depth, t, t2, true);
-                    if v1 != t {
-                        return self.unify::<true>(depth, v1, t2);
-                    }
+                    return self.unify(depth, t, v2);
                 }
                 false
             }
@@ -489,7 +469,7 @@ impl TypeChecker<'_, '_> {
             return true;
         }
         if self.tc_cache.probe_depth > 0 {
-            return self.unify_spine::<true>(depth, sx, sy, sig, limit);
+            return self.unify_spine(depth, sx, sy, sig, limit);
         }
         let Some(pairs) = self.probe_pairs(sx, sy, sig, limit) else {
             return false;
@@ -506,7 +486,7 @@ impl TypeChecker<'_, '_> {
             self.tc_cache.probe_budget = Self::PROBE_CAP;
             self.tc_cache.probe_exhausted = false;
             self.tc_cache.probe_depth = 1;
-            let ok = self.unify::<true>(depth, va, vb);
+            let ok = self.unify(depth, va, vb);
             self.tc_cache.probe_depth = 0;
             if self.tc_cache.probe_exhausted {
                 self.tc_cache.conv_cache_neg_probe.clear();
@@ -529,12 +509,12 @@ impl TypeChecker<'_, '_> {
             if f1 == t && f2 == t2 {
                 return false;
             }
-            return self.unify::<true>(depth, f1, f2);
+            return self.unify(depth, f1, f2);
         }
-        self.unify::<true>(depth, v1, v2)
+        self.unify(depth, v1, v2)
     }
 
-    fn unify_iota<const RIGID: bool>(
+    fn unify_iota(
         &mut self,
         depth: u32,
         t: V,
@@ -550,28 +530,19 @@ impl TypeChecker<'_, '_> {
         } else {
             (Sig::ALL_RELEVANT, 0)
         };
-        if RIGID {
-            if heads_match && self.spine_probe(depth, sx, sy, sig, limit) {
-                return true;
-            }
-            if self.try_proof_irrel_at(depth, t, t2) {
-                return true;
-            }
-            let v1 = self.iota_or_self(depth, t);
-            let v2 = self.iota_or_self(depth, t2);
-            let progressed = v1 != t || v2 != t2;
-            if progressed {
-                return self.unify::<true>(depth, v1, v2);
-            }
-            if heads_match {
-                return self.unify_spine::<true>(depth, sx, sy, sig, limit);
-            }
-            false
-        } else if heads_match {
-            self.unify_spine::<false>(depth, sx, sy, sig, limit)
-        } else {
-            false
+        if heads_match && self.spine_probe(depth, sx, sy, sig, limit) {
+            return true;
         }
+        if self.try_proof_irrel_at(depth, t, t2) {
+            return true;
+        }
+        let v1 = self.iota_or_self(depth, t);
+        let v2 = self.iota_or_self(depth, t2);
+        let progressed = v1 != t || v2 != t2;
+        if progressed {
+            return self.unify(depth, v1, v2);
+        }
+        heads_match && self.unify_spine(depth, sx, sy, sig, limit)
     }
 
     fn iota_or_self(&mut self, depth: u32, v: V) -> V {
@@ -597,14 +568,7 @@ impl TypeChecker<'_, '_> {
         )
     }
 
-    fn unify_spine<const RIGID: bool>(
-        &mut self,
-        depth: u32,
-        sx: S,
-        sy: S,
-        sig: Sig,
-        limit: u32,
-    ) -> bool {
+    fn unify_spine(&mut self, depth: u32, sx: S, sy: S, sig: Sig, limit: u32) -> bool {
         if sx == sy {
             return true;
         }
@@ -618,7 +582,7 @@ impl TypeChecker<'_, '_> {
                     prev: pb, elim: eb, ..
                 },
             ) => {
-                if !self.unify_spine::<RIGID>(depth, pa, pb, sig, limit) {
+                if !self.unify_spine(depth, pa, pb, sig, limit) {
                     return false;
                 }
                 match (ea.view(), eb.view()) {
@@ -627,7 +591,7 @@ impl TypeChecker<'_, '_> {
                         if idx < limit && sig.arg_is_ignorable(idx) {
                             return true;
                         }
-                        self.unify::<RIGID>(depth, va, vb)
+                        self.unify(depth, va, vb)
                     }
                     (
                         ElimView::Proj {
@@ -673,10 +637,7 @@ impl TypeChecker<'_, '_> {
         sig.result_is_not_proof(k)
     }
 
-    fn unify_cold<const RIGID: bool>(&mut self, depth: u32, x: V, y: V) -> bool {
-        if !RIGID {
-            return false;
-        }
+    fn unify_cold(&mut self, depth: u32, x: V, y: V) -> bool {
         if self.try_proof_irrel_at(depth, x, y) {
             return true;
         }
@@ -686,14 +647,14 @@ impl TypeChecker<'_, '_> {
                 let fresh = self.mk_bvar_hc(depth, domain);
                 let lhs = self.apply_closure(depth + 1, body, fresh, None);
                 let rhs = self.apply(depth + 1, y, fresh);
-                return self.unify::<true>(depth + 1, lhs, rhs);
+                return self.unify(depth + 1, lhs, rhs);
             }
             (_, Value::Lam { body, .. }) if self.vals().kind(x) != VT::Lam => {
                 let domain = self.lam_domain(depth, y);
                 let fresh = self.mk_bvar_hc(depth, domain);
                 let lhs = self.apply(depth + 1, x, fresh);
                 let rhs = self.apply_closure(depth + 1, body, fresh, None);
-                return self.unify::<true>(depth + 1, lhs, rhs);
+                return self.unify(depth + 1, lhs, rhs);
             }
             _ => {}
         }
@@ -714,7 +675,7 @@ impl TypeChecker<'_, '_> {
             } = self.val(ty_f)
                 && self.can_be_struct_memo(ind_name)
             {
-                if !self.unify::<true>(depth, xt, yt) {
+                if !self.unify(depth, xt, yt) {
                     return false;
                 }
                 return self.is_unit_inductive(ind_name)
@@ -768,7 +729,7 @@ impl TypeChecker<'_, '_> {
         ) {
             let dx = self.lam_domain(depth, x);
             let dy = self.lam_domain(depth, y);
-            if !self.unify::<true>(depth, dx, dy) {
+            if !self.unify(depth, dx, dy) {
                 return false;
             }
         }
@@ -806,7 +767,7 @@ impl TypeChecker<'_, '_> {
         for i in 0..num_fields {
             let proj = self.do_proj(depth, ind_name, i, x);
             let rhs = yargs[usize::from(num_params) + usize::from(i)];
-            if !self.unify::<true>(depth, proj, rhs) {
+            if !self.unify(depth, proj, rhs) {
                 return false;
             }
         }
@@ -823,7 +784,7 @@ impl TypeChecker<'_, '_> {
         ctor.num_fields == 0
     }
 
-    fn conv_nat<const RIGID: bool>(&mut self, depth: u32, x: V, y: V) -> Option<bool> {
+    fn conv_nat(&mut self, depth: u32, x: V, y: V) -> Option<bool> {
         if !self.may_be_nat(x) && !self.may_be_nat(y) {
             return None;
         }
@@ -838,7 +799,7 @@ impl TypeChecker<'_, '_> {
         let px = self.value_nat_pred(x);
         let py = self.value_nat_pred(y);
         match (px, py) {
-            (Some(a), Some(b)) => Some(self.unify::<RIGID>(depth, a, b)),
+            (Some(a), Some(b)) => Some(self.unify(depth, a, b)),
             _ => None,
         }
     }
