@@ -461,12 +461,28 @@ impl TypeChecker<'_, '_> {
         if let Some(t) = self.vals().ty(v) {
             return t;
         }
-        let t = self.value_type_uncached(depth, v);
+        let t = match self.vals().spine(v) {
+            Spine::Empty => self.head_type(v),
+            Spine::Snoc { prev, elim } => {
+                let ty = self.value_type(depth, prev);
+                match elim {
+                    Elim::App(a) => {
+                        let Value::Pi { domain, body } = self.force_all_val(depth, ty) else {
+                            reject!("value_type: expected Pi")
+                        };
+                        self.apply_closure(depth, body, a, Some(domain))
+                    }
+                    Elim::Proj(ty_name, idx) => self
+                        .proj_field_type_with(depth, prev, ty, ty_name, idx)
+                        .unwrap_or_else(|| reject!("value_type: bad proj")),
+                }
+            }
+        };
         self.vals_mut().set_ty(v, t);
         t
     }
 
-    fn value_type_uncached(&mut self, depth: u32, v: V) -> V {
+    fn head_type(&mut self, v: V) -> V {
         match self.val(v) {
             Value::Sort { level } => {
                 let s = self.ctx.succ(level);
@@ -493,54 +509,17 @@ impl TypeChecker<'_, '_> {
                 let levels = self.ctx.alloc_levels(&[]);
                 self.mk_head_hc(RigidHead::Inductive(n, levels))
             }
-            Value::Rigid { head, spine } => {
-                let head_ty = self.rigid_head_type(depth, head);
-                let prev = self.mk_head_hc(head);
-                self.spine_type_with_value(depth, head_ty, prev, spine)
-            }
-            Value::Unfold { head, spine, .. } => {
-                let head_ty = self.const_head_type(head.name, head.levels);
-                let prev = self.mk_unfold_head(head.name, head.levels);
-                self.spine_type_with_value(depth, head_ty, prev, spine)
-            }
+            Value::Rigid { head, .. } => match head {
+                RigidHead::BVar(_, ty) => ty,
+                RigidHead::Axiom(n, ls)
+                | RigidHead::Ctor(n, ls)
+                | RigidHead::Recursor(n, ls)
+                | RigidHead::QuotConst(n, ls)
+                | RigidHead::Inductive(n, ls) => self.const_head_type(n, ls),
+            },
+            Value::Unfold { head, .. } => self.const_head_type(head.name, head.levels),
             Value::Pi { .. } | Value::Lam { .. } => panic!("value_type: Pi/Lam not supported"),
         }
-    }
-
-    fn rigid_head_type(&mut self, _depth: u32, head: RigidHead) -> V {
-        match head {
-            RigidHead::BVar(_, ty) => ty,
-            RigidHead::Axiom(n, ls)
-            | RigidHead::Ctor(n, ls)
-            | RigidHead::Recursor(n, ls)
-            | RigidHead::QuotConst(n, ls)
-            | RigidHead::Inductive(n, ls) => self.const_head_type(n, ls),
-        }
-    }
-
-    fn spine_type_with_value(&mut self, depth: u32, mut ty: V, prev_head: V, spine: S) -> V {
-        let mut prev = prev_head;
-        for elim in self.vals().spine_to_vec(spine) {
-            match elim {
-                Elim::App(a) => {
-                    let ty_f = self.force_all(depth, ty);
-                    match self.val(ty_f) {
-                        Value::Pi { domain, body } => {
-                            ty = self.apply_closure(depth, body, a, Some(domain));
-                        }
-                        _ => reject!("spine_type_with_value: expected Pi"),
-                    }
-                    prev = self.apply(depth, prev, a);
-                }
-                Elim::Proj(ty_name, idx) => {
-                    ty = self
-                        .proj_field_type_with(depth, prev, ty, ty_name, idx)
-                        .unwrap_or_else(|| reject!("spine_type_with_value: bad proj"));
-                    prev = self.do_proj(depth, ty_name, idx, prev);
-                }
-            }
-        }
-        ty
     }
 
     pub(crate) fn whnf_head(&mut self, depth: u32, v: V) -> V {
