@@ -114,11 +114,6 @@ impl KeyTag {
     pub(crate) fn u64(self) -> u64 {
         self as u64
     }
-
-    #[inline]
-    pub(crate) fn u128(self) -> u128 {
-        self as u128
-    }
 }
 
 impl RigidHead {

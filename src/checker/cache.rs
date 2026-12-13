@@ -115,12 +115,11 @@ caches! {
         #[session(None)] placeholder: Option<V>,
         #[cap(SESSION_SMALL)] closed_eval_cache: PtrMap<ExprId, V>,
         #[cap(SESSION_SMALL)] closed_lsub_eval_cache: PtrMap<(ExprId, LsubId), V>,
-        #[keep(Reset::with_cap(SMALL))] whnf_store: PtrMap<u64, (u128, ExprId, ExprId)>,
+        #[keep(Reset::with_cap(SMALL))] whnf_store: PtrMap<u64, (ExprId, ExprId)>,
         #[keep(Box::new([0; 1024]))] whnf_store_filter: Box<[u64; 1024]>,
         #[keep(Box::new([0; 1024]))] whnf_head_filter: Box<[u64; 1024]>,
         #[keep(vec![0; WHNF_ADMIT_LEN].into_boxed_slice().try_into().expect("admit table size"))]
         whnf_admit: Box<[u8; WHNF_ADMIT_LEN]>,
-        #[cap(SESSION)] global_value_cache: PtrMap<(V, u32), Result<(u128, bool), u8>>,
         #[cap(SESSION)] open_eval_cache: PtrMap<(u32, ExprId), V>,
         #[cap(SESSION)] type_cache: PtrMap<(u32, ExprId), CachedType>,
         #[cap(SESSION)] quote_cache: PtrMap<(V, u32), ExprId>,
