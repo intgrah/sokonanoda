@@ -5,17 +5,18 @@ use crate::checker::cache::memo;
 use crate::checker::env::Declar;
 use crate::checker::tc::TypeChecker;
 use crate::checker::value::{
-    AppEntry, Closure, ConstKind, E, EMPTY_ENV, Elim, RigidHead, S, Spine, V, Value,
+    AppEntry, Closure, ConstKind, E, EMPTY_ENV, Elim, Fibre, RigidHead, S, Spine, UnfoldHead, V,
+    VT, Value,
 };
 use crate::outcome::{ensure, reject};
 use crate::term::expr::{Expr, SPINE, SpineArgs, StoredExpr};
-use crate::term::id::{ExprId, LevelsId, NameId, ZERO};
+use crate::term::id::{ExprId, LevelId, LevelsId, NameId, ZERO};
 
 mod environment;
 mod reduction;
 mod whnf_cache;
 
-impl TypeChecker<'_, '_> {
+impl<'t> TypeChecker<'_, 't> {
     #[inline(always)]
     pub(crate) fn eval(&mut self, depth: u32, env: E, e: ExprId) -> V {
         let node = *self.ctx.stored(e);
@@ -55,6 +56,37 @@ impl TypeChecker<'_, '_> {
             (key, e),
             self.eval_no_cache(depth, env, e, node.expr)
         )
+    }
+
+    pub(super) fn eval_typed(&mut self, depth: u32, env: E, e: ExprId, domain: V) -> V {
+        let node = *self.ctx.stored(e);
+        match node.expr {
+            Expr::Var { dbj_idx } => self.vals().env_lookup(env, dbj_idx).expect("loose bvar"),
+            Expr::App { .. } | Expr::Let { .. } | Expr::Proj { .. }
+                if self.fibre(depth, domain) == Some(Fibre::Proof) =>
+            {
+                let env = self.prune_env(env, node.mask);
+                let loose = self.ctx.loose(e);
+                self.vals_mut().mk_proof(domain, env, e, loose)
+            }
+            _ => self.eval_node(depth, env, e, node),
+        }
+    }
+
+    pub(crate) fn representative(&mut self, depth: u32, mut v: V) -> V {
+        if self.vals().kind(v) != VT::Proof {
+            return v;
+        }
+        while let Value::Proof { env, term, .. } = self.val(v) {
+            v = if let Some(r) = self.vals().step(v) {
+                r
+            } else {
+                let r = self.eval(depth, env, term);
+                self.vals_mut().set_step(v, r);
+                r
+            };
+        }
+        v
     }
 
     fn eval_no_cache(&mut self, depth: u32, env: E, e: ExprId, first: Expr) -> V {
@@ -102,7 +134,7 @@ impl TypeChecker<'_, '_> {
                 let mut env = env;
                 let mut cursor = e;
                 while let Expr::Let { val, body, .. } = self.ctx.ex(cursor) {
-                    env = self.bind_argument(depth, env, body, env, val);
+                    env = self.bind_argument(depth, env, body, env, val, None);
                     cursor = body;
                 }
                 self.eval(depth, env, cursor)
@@ -173,6 +205,7 @@ impl TypeChecker<'_, '_> {
         body: ExprId,
         arg_env: E,
         arg: ExprId,
+        domain: Option<V>,
     ) -> E {
         let mask = self.ctx.mask(body);
         if mask == 0 {
@@ -180,6 +213,8 @@ impl TypeChecker<'_, '_> {
         }
         let value = if mask & 1 == 0 {
             self.placeholder()
+        } else if let Some(ty) = domain {
+            self.eval_typed(depth, arg_env, arg, ty)
         } else {
             self.eval(depth, arg_env, arg)
         };
@@ -237,7 +272,7 @@ impl TypeChecker<'_, '_> {
                 let mut body = clo.body;
                 loop {
                     i -= 1;
-                    benv = self.bind_argument(depth, benv, body, env, rev_args[i]);
+                    benv = self.bind_argument(depth, benv, body, env, rev_args[i], None);
                     match self.ctx.ex(body) {
                         Expr::Lambda { body: inner, .. } if i > 0 => body = inner,
                         _ => break,
@@ -319,6 +354,10 @@ impl TypeChecker<'_, '_> {
     #[inline(never)]
     fn apply_new(&mut self, depth: u32, f: V, a: V, entry: AppEntry) -> V {
         match self.val(f) {
+            Value::Proof { .. } => {
+                let fun = self.representative(depth, f);
+                self.apply(depth, fun, a)
+            }
             Value::Lam { body: clo, .. } => {
                 let clo_env = clo.env;
                 let clo_body = clo.body;
@@ -413,6 +452,109 @@ impl TypeChecker<'_, '_> {
         spine
     }
 
+    fn codomain_level(&mut self, mut depth: u32, mut ty: V) -> Option<LevelId> {
+        while let Value::Pi { domain, body } = self.val(ty) {
+            let x = self.mk_bvar_hc(depth, domain);
+            depth += 1;
+            ty = self.apply_closure(depth, body, x, Some(domain));
+        }
+        self.level_of_type(depth, ty)
+    }
+
+    fn fibre(&mut self, depth: u32, ty: V) -> Option<Fibre> {
+        if let Some(fibre) = self.vals().fibre(ty) {
+            return Some(fibre);
+        }
+        let fibre = if self.vals().kind(ty) == VT::Sort {
+            Fibre::Data
+        } else {
+            let level = self.codomain_level(depth, ty)?;
+            self.ctx.fibre(level)
+        };
+        self.vals_mut().set_fibre(ty, fibre);
+        Some(fibre)
+    }
+
+    pub(crate) fn is_prop_type(&mut self, depth: u32, ty: V) -> bool {
+        self.fibre(depth, ty)
+            .unwrap_or_else(|| reject!("expected a sort"))
+            == Fibre::Proof
+    }
+
+    pub(crate) fn telescope(&mut self, f: V) -> &'t [Fibre] {
+        if self.env.has_temp_ext() || self.vals().has_proj(f) {
+            return &[];
+        }
+        let (Value::Rigid {
+            head: RigidHead::Const(_, name, levels),
+            ..
+        }
+        | Value::Unfold {
+            head: UnfoldHead { name, levels },
+            ..
+        }) = self.val(f)
+        else {
+            return &[];
+        };
+        let key = (name, levels);
+        if let Some(domains) = self.ctx.telescopes.get(&key) {
+            return domains;
+        }
+        self.ctx.telescopes.insert(key, &[]);
+        let (params, sorts) = self.domain_sorts(name);
+        ensure!(
+            self.ctx.levels(params).len() == self.ctx.levels(levels).len(),
+            "wrong number of universe levels for {}",
+            self.ctx.display(name)
+        );
+        let domains = self
+            .ctx
+            .arena
+            .alloc_slice_fill_iter(sorts.iter().map(|&sort| {
+                let level = self.ctx.subst_level(sort, params, levels);
+                self.ctx.fibre(level)
+            }));
+        self.ctx.telescopes.insert(key, domains);
+        domains
+    }
+
+    fn domain_sorts(&mut self, name: NameId) -> (LevelsId, &'t [LevelId]) {
+        if let Some(sorts) = self.ctx.domain_sorts.get(&name) {
+            return sorts;
+        }
+        let Some(decl) = self.env.get_declar(name) else {
+            reject!("unknown constant {}", self.ctx.display(name))
+        };
+        let params = decl.info().uparams;
+        let mut ty = self.const_head_type(name, params);
+        let mut domains = smallvec::SmallVec::<[LevelId; 8]>::new();
+        let mut depth = 0;
+        while let Value::Pi { domain, body } = self.val(ty) {
+            let Some(sort) = self.codomain_level(depth, domain) else {
+                break;
+            };
+            domains.push(sort);
+            let x = self.mk_bvar_hc(depth, domain);
+            depth += 1;
+            ty = self.apply_closure(depth, body, x, Some(domain));
+        }
+        let sorts = (params, &*self.ctx.arena.alloc_slice_copy(&domains));
+        self.ctx.domain_sorts.insert(name, sorts);
+        sorts
+    }
+
+    pub(crate) fn argument_fibre(&mut self, depth: u32, f: V, domains: &[Fibre]) -> Fibre {
+        if let Some(&domain) = domains.get(self.vals().spine_len(f) as usize) {
+            return domain;
+        }
+        let ty = self.value_type(depth, f);
+        let Value::Pi { domain, .. } = self.force_all_val(depth, ty) else {
+            reject!("expected a function type")
+        };
+        self.fibre(depth, domain)
+            .unwrap_or_else(|| reject!("expected a sort"))
+    }
+
     pub(crate) fn value_type(&mut self, depth: u32, v: V) -> V {
         if let Some(t) = self.vals().ty(v) {
             return t;
@@ -440,6 +582,7 @@ impl TypeChecker<'_, '_> {
 
     fn head_type(&mut self, v: V) -> V {
         match self.val(v) {
+            Value::Proof { proposition, .. } => proposition,
             Value::Sort { level } => {
                 let s = self.ctx.succ(level);
                 let s = self.ctx.simplify(s);
@@ -491,6 +634,7 @@ impl TypeChecker<'_, '_> {
         let mut steps = 0u32;
         let result = loop {
             match self.val(cur) {
+                Value::Proof { .. } => cur = self.representative(depth, cur),
                 Value::Unfold { .. } => {
                     let next = self.unfold_value(depth, cur);
                     if next == cur {

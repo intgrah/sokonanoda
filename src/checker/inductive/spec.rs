@@ -26,7 +26,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
             if i < st.local_params.len() {
                 let stored = st.local_params[i];
                 let expected = self.eval(depth, env, stored);
-                ensure!(self.def_eq_at(depth, domain, expected), "def_eq failed");
+                ensure!(self.conv_types_at(depth, domain, expected), "def_eq failed");
             } else {
                 let binder_type = self.quote(depth, domain);
                 indices.push(binder_type);

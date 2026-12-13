@@ -128,7 +128,6 @@ caches! {
         #[cap(SESSION)] quote_cache: PtrMap<(V, u32), ExprId>,
         #[session_cap(SMALL)] level_subs: PtrMap<(LevelsId, LevelsId), LsubId>,
         #[session_cap(0)] prune_dm: Box<[(u64, E, E); PRUNE_DM_LEN]>,
-        #[cap(SMALL)] struct_eta_cache: PtrMap<(V, NameId), Option<V>>,
         #[cap(SMALL)] ind_occ_cache: PtrMap<V, bool>,
         #[memos(Vals::new())] vals: Vals,
     }

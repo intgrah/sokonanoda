@@ -251,19 +251,6 @@ impl TcCtx<'_> {
         }
     }
 
-    pub(crate) fn is_zero_under(&self, l: LevelId, params: &[LevelId], args: &[LevelId]) -> bool {
-        match self.level(l) {
-            Zero => true,
-            Succ(..) => false,
-            Param(..) => params
-                .iter()
-                .position(|p| *p == l)
-                .is_some_and(|i| self.is_always_zero(args[i])),
-            Max(a, b) => self.is_zero_under(a, params, args) && self.is_zero_under(b, params, args),
-            IMax(_, b) => self.is_zero_under(b, params, args),
-        }
-    }
-
     fn is_always_one(&self, l: LevelId) -> bool {
         match self.level(l) {
             Succ(pred) => self.is_always_zero(pred),

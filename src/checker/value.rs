@@ -113,6 +113,7 @@ pub(crate) enum KeyTag {
     Lam,
     Pi,
     LevelSub,
+    Proof,
 }
 
 impl KeyTag {
@@ -139,6 +140,7 @@ impl VT {
             VT::Unfold => KeyTag::Unfold,
             VT::Lam => KeyTag::Lam,
             VT::Pi => KeyTag::Pi,
+            VT::Proof => KeyTag::Proof,
         }
     }
 }
@@ -155,15 +157,19 @@ pub enum Elim {
     Proj(NameId, u16),
 }
 
-impl Elim {
-    #[inline]
-    pub fn is_app(self) -> bool {
-        matches!(self, Elim::App(_))
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fibre {
+    Proof,
+    Data,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum Value {
+    Proof {
+        proposition: V,
+        env: E,
+        term: ExprId,
+    },
     Rigid {
         head: RigidHead,
         spine: S,
@@ -203,6 +209,7 @@ pub(crate) enum VT {
     Unfold,
     Lam,
     Pi,
+    Proof,
 }
 
 const SPINE_PROJ: u8 = 1;
@@ -210,6 +217,8 @@ const HAS_BVAR: u8 = 2;
 const HEAD_ACTIVE: u8 = 4;
 const IS_APP: u8 = 8;
 const IS_PROJ: u8 = 16;
+const PROOF_FIBRE: u8 = 32;
+const DATA_FIBRE: u8 = 64;
 const SPINE_FLAGS: u8 = SPINE_PROJ | HAS_BVAR | HEAD_ACTIVE;
 
 #[derive(Clone, Copy)]
@@ -436,13 +445,14 @@ impl Vals {
             n.step = 0;
             n.whnf = 0;
             n.ty = 0;
+            n.flags &= !(PROOF_FIBRE | DATA_FIBRE);
         }
     }
 
     #[inline(always)]
     fn memo_node(&mut self, v: V) -> &mut VNode {
         let n = at_mut(&mut self.nodes, v.index());
-        if n.step | n.whnf | n.ty == 0 {
+        if n.step | n.whnf | n.ty == 0 && n.flags & (PROOF_FIBRE | DATA_FIBRE) == 0 {
             self.memoized.push(v);
         }
         at_mut(&mut self.nodes, v.index())
@@ -486,6 +496,11 @@ impl Vals {
         };
         let rigid = |head: RigidHead| Value::Rigid { head, spine: v };
         match n.kind {
+            VT::Proof => Value::Proof {
+                proposition: VId(n.a),
+                env: EnvId(n.b),
+                term: ExprId::from_raw(n.c),
+            },
             VT::Sort => Value::Sort {
                 level: LevelId::from_raw(n.a),
             },
@@ -620,6 +635,21 @@ impl Vals {
     }
 
     #[inline(always)]
+    pub(crate) fn fibre(&self, ty: V) -> Option<Fibre> {
+        match self.node(ty).flags & (PROOF_FIBRE | DATA_FIBRE) {
+            PROOF_FIBRE => Some(Fibre::Proof),
+            DATA_FIBRE => Some(Fibre::Data),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_fibre(&mut self, ty: V, fibre: Fibre) {
+        self.memo_node(ty).flags |= match fibre {
+            Fibre::Proof => PROOF_FIBRE,
+            Fibre::Data => DATA_FIBRE,
+        };
+    }
+
     pub(crate) fn set_ty(&mut self, v: V, r: V) {
         self.memo_node(v).ty = r.0;
     }
@@ -680,6 +710,13 @@ impl Vals {
                 true,
             ),
             _ => match self.val(v) {
+                Value::Proof { env, term, .. } => {
+                    let (e, closed) = self.env_slots_key(env, n.loose);
+                    (
+                        kmix(kmix(KeyTag::Proof.u64(), term.raw().into()), e),
+                        closed,
+                    )
+                }
                 Value::Rigid { head, .. } => self.head_key(head),
                 Value::Lam { binder_type, body } => {
                     let (b, c) = self.closure_key(&body);
@@ -1006,6 +1043,17 @@ impl Vals {
             b: ty_name.raw(),
             c: spine_head(s, &sl).0,
             d: spine_len(&sl) + 1,
+            ..BLANK
+        })
+    }
+
+    pub(crate) fn mk_proof(&mut self, proposition: V, env: E, term: ExprId, loose: u16) -> V {
+        self.intern(VNode {
+            kind: VT::Proof,
+            loose,
+            a: proposition.0,
+            b: env.0,
+            c: term.raw(),
             ..BLANK
         })
     }

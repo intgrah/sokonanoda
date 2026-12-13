@@ -4,7 +4,7 @@
 use crate::checker::context::TcCtx;
 use crate::term::expr::Expr;
 use crate::term::hash::FxIndexMap;
-use crate::term::id::{ExprId, LevelsId, NameId};
+use crate::term::id::{ExprId, LevelId, LevelsId, NameId};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -83,6 +83,8 @@ pub enum Declar {
 /// information to begin the process of checking an inductive declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InductiveData {
+    pub(crate) sort: Option<LevelId>,
+    pub(crate) is_data: bool,
     pub(crate) info: DeclarInfo,
     /// `true` when recursive (that is, the inductive type appears as an argument in a constructor).
     pub(crate) is_recursive: bool,
@@ -135,6 +137,7 @@ pub struct RecursorData {
     pub num_motives: u16,
     pub num_minors: u16,
     pub rec_rules: Arc<[RecRule]>,
+    pub large_elim: bool,
     pub is_k: bool,
 }
 
@@ -302,26 +305,13 @@ impl<'x> Env<'x> {
     /// (1) the inductive declaration is not recursive, (2) the declaration has only one
     /// constructor, and (3) the type is declared with no indices.
     pub(crate) fn can_be_struct(&self, n: NameId) -> bool {
-        self.get_structure(n, false).is_some()
+        self.get_structure(n).is_some()
     }
 
-    pub(crate) fn get_structure(&self, n: NameId, rec_ok: bool) -> Option<&InductiveData> {
-        match self.get_inductive(n) {
-            Some(
-                i @ InductiveData {
-                    is_recursive,
-                    num_indices,
-                    all_ctor_names,
-                    ..
-                },
-            ) if (all_ctor_names.len() == 1)
-                && (*num_indices == 0)
-                && (rec_ok || !is_recursive) =>
-            {
-                Some(i)
-            }
-            _ => None,
-        }
+    pub(crate) fn get_structure(&self, n: NameId) -> Option<&InductiveData> {
+        self.get_inductive(n).filter(|ind| {
+            ind.all_ctor_names.len() == 1 && ind.num_indices == 0 && !ind.is_recursive
+        })
     }
 
     /// Get the value of a declaration, if that declaration has an associated value (only

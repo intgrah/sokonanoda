@@ -1469,6 +1469,8 @@ impl Parser {
                     self.add_declar(
                         name,
                         Declar::Inductive(InductiveData {
+                            sort: None,
+                            is_data: false,
                             info: DeclarInfo { name, uparams, ty },
                             is_recursive: false,
                             is_nested: false,

@@ -4,18 +4,17 @@
 use super::cache::{ExprCache, Reset, SESSION, SMALL, TcCache};
 use super::ptrmap::PtrMap;
 use crate::checker::env::{DeclarMap, Env, EnvLimit};
-use crate::checker::relevance::{Sig, SigTemplate};
 use crate::checker::tc::TypeChecker;
+use crate::checker::value::Fibre;
 use crate::config::Config;
 use crate::term::expr::{Expr, ExprNode, StoredExpr};
-use crate::term::hash::{FxHashMap, FxHashSet, GOLDEN};
+use crate::term::hash::{FxHashMap, GOLDEN};
 use crate::term::id::{ANON, BigId, ExprId, LOCAL, LevelId, LevelsId, NameId, StrId};
 use crate::term::intern::{NameCache, Terms};
 use crate::term::level::Level;
 use crate::term::name::{Name, NameDisplay, NameSource, NatRed};
 use bumpalo::Bump;
 use num_bigint::BigUint;
-use rustc_hash::FxBuildHasher;
 use std::sync::Arc;
 
 pub struct ExportFile {
@@ -188,9 +187,8 @@ pub struct TcCtx<'t> {
     local: bool,
     env_ext: Option<Arc<DeclarMap>>,
     pub(crate) expr_cache: ExprCache,
-    pub(crate) sig_cache: PtrMap<(NameId, LevelsId), Sig>,
-    pub(crate) sig_templates: PtrMap<NameId, SigTemplate<'t>>,
-    pub(crate) sig_computing: FxHashSet<NameId>,
+    pub(crate) telescopes: PtrMap<(NameId, LevelsId), &'t [Fibre]>,
+    pub(crate) domain_sorts: PtrMap<NameId, (LevelsId, &'t [LevelId])>,
     pub(crate) subst_level_cache: PtrMap<(LevelId, LevelsId, LevelsId), LevelId>,
     pub(crate) leq_cache: PtrMap<(LevelId, LevelId), bool>,
     checked_closed: Box<[(ExprId, LevelsId)]>,
@@ -226,9 +224,8 @@ impl<'t> TcCtx<'t> {
             local: true,
             env_ext: None,
             expr_cache: ExprCache::new(),
-            sig_cache: Reset::with_cap(SESSION),
-            sig_templates: Reset::with_cap(SMALL),
-            sig_computing: FxHashSet::with_capacity_and_hasher(SMALL, FxBuildHasher),
+            telescopes: Reset::with_cap(SESSION),
+            domain_sorts: Reset::with_cap(SMALL),
             subst_level_cache: Reset::with_cap(SMALL),
             leq_cache: Reset::with_cap(SMALL),
             checked_closed: vec![
@@ -296,6 +293,14 @@ impl<'t> TcCtx<'t> {
     }
 
     #[inline(always)]
+    pub(crate) fn fibre(&self, l: LevelId) -> Fibre {
+        if self.is_always_zero(l) {
+            Fibre::Proof
+        } else {
+            Fibre::Data
+        }
+    }
+
     pub(crate) fn level(&self, l: LevelId) -> Level {
         self.terms(l.is_local()).levels.items[l.index()]
     }

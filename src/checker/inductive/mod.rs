@@ -267,6 +267,8 @@ impl InductiveCheckState {
         let mut env_extension = crate::term::hash::new_fx_index_map();
         for (idx, inductive) in self.all_inductives_incl_specialized.iter().enumerate() {
             let t = Declar::Inductive(InductiveData {
+                sort: self.block_codom,
+                is_data: self.is_nonzero.unwrap(),
                 info: DeclarInfo {
                     name: inductive.name,
                     ty: inductive.ty,
@@ -360,6 +362,8 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
             let num_params = st.num_params();
             let num_indices = u16::try_from(st.local_indices[idx].len()).unwrap();
             out.push(Declar::Inductive(InductiveData {
+                sort: st.block_codom,
+                is_data: st.is_nonzero.unwrap(),
                 info,
                 is_recursive,
                 is_nested: st.is_nested(),

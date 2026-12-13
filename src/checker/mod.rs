@@ -13,6 +13,5 @@ pub(crate) mod nat;
 pub(crate) mod ptrmap;
 pub(crate) mod quot;
 pub(crate) mod quote;
-pub(crate) mod relevance;
 pub(crate) mod tc;
 pub(crate) mod value;

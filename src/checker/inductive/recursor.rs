@@ -295,6 +295,7 @@ impl TypeChecker<'_, '_> {
                 num_motives: st.num_motives(),
                 num_minors: st.num_minors(),
                 rec_rules: rules,
+                large_elim: st.rec_uparams.unwrap() != st.uparams,
                 is_k: st.k_target.unwrap(),
             }));
         }

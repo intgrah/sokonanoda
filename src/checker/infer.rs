@@ -207,8 +207,7 @@ impl TypeChecker<'_, '_> {
                     let val_ty = self.infer_value(flag, depth, env, ctx, val);
                     ensure!(self.conv_types_at(depth, dom, val_ty), "let def_eq failed");
                 }
-                let slot = self.eval(depth, env, val);
-                let env2 = self.env_extend(env, slot);
+                let env2 = self.bind_argument(depth, env, body, env, val, Some(dom));
                 let ctx2 = self.ctx_extend(ctx, dom);
                 self.infer_value(flag, depth, env2, ctx2, body)
             }
@@ -247,15 +246,21 @@ impl TypeChecker<'_, '_> {
             if let Some((tenv, t)) = telescope
                 && let Pi { binder_type, body } = self.ctx.ex(t)
             {
-                if flag == Check {
+                let domain = if flag == Check {
                     let arg_ty = self.infer_value(flag, depth, env, ctx, arg);
                     let domain = self.eval(depth, tenv, binder_type);
                     ensure!(
                         self.conv_types_at(depth, domain, arg_ty),
                         "app arg def_eq failed"
                     );
-                }
-                telescope = Some((self.bind_argument(depth, tenv, body, env, arg), body));
+                    Some(domain)
+                } else {
+                    None
+                };
+                telescope = Some((
+                    self.bind_argument(depth, tenv, body, env, arg, domain),
+                    body,
+                ));
                 continue;
             }
             if let Some((tenv, t)) = telescope.take() {
@@ -276,11 +281,12 @@ impl TypeChecker<'_, '_> {
                 if self.ctx.ignores_binder(body.body) {
                     fty = self.apply_closure(depth, body, domain, Some(domain));
                 } else {
-                    let av = self.eval(depth, env, arg);
+                    let av = self.eval_typed(depth, env, arg, domain);
                     fty = self.apply_closure(depth, body, av, Some(domain));
                 }
             } else {
-                let next_env = self.bind_argument(depth, body.env, body.body, env, arg);
+                let next_env =
+                    self.bind_argument(depth, body.env, body.body, env, arg, Some(domain));
                 telescope = Some((next_env, body.body));
             }
         }
@@ -402,6 +408,6 @@ impl TypeChecker<'_, '_> {
         self.check_declared_sort(d, depth, env, ctx, ty);
         let val_ty = self.infer_value(Check, depth, env, ctx, val);
         let declared = self.eval(depth, env, ty);
-        ensure!(self.def_eq_at(depth, val_ty, declared), "def_eq failed");
+        ensure!(self.conv_types_at(depth, val_ty, declared), "def_eq failed");
     }
 }

@@ -23,6 +23,10 @@ impl TypeChecker<'_, '_> {
                     }
                 }
                 Spine::Empty => match self.val(v) {
+                    Value::Proof { .. } => {
+                        let term = self.representative(depth, v);
+                        self.quote(depth, term)
+                    }
                     Value::Sort { level, .. } => self.ctx.mk_sort(level),
                     Value::NatLit { lit, .. } => self
                         .ctx

@@ -39,7 +39,18 @@ impl<'x> TypeChecker<'x, '_> {
     }
 
     pub(crate) fn do_proj(&mut self, depth: u32, ty_name: NameId, idx: u16, v: V) -> V {
-        let v = self.whnf_head(depth, v);
+        let v = match self.vals().kind(v) {
+            VT::Proof => self.representative(depth, v),
+            VT::Unfold | VT::Const(ConstKind::Recursor | ConstKind::Quot)
+                if self
+                    .env
+                    .get_inductive(ty_name)
+                    .is_some_and(|ind| ind.is_data) =>
+            {
+                self.whnf_head(depth, v)
+            }
+            _ => v,
+        };
         match self.val(v) {
             Value::Rigid {
                 head: RigidHead::Const(ConstKind::Ctor, ctor_name, _),
@@ -56,7 +67,7 @@ impl<'x> TypeChecker<'x, '_> {
                         return field;
                     }
                 }
-                self.proj_extend_spine(ty_name, idx, v)
+                self.vals_mut().proj(v, ty_name, idx)
             }
             Value::NatLit { lit, .. } => {
                 let ctor = self
@@ -70,17 +81,8 @@ impl<'x> TypeChecker<'x, '_> {
                     .expect("do_proj: str_lit_to_ctor_val failed");
                 self.do_proj(depth, ty_name, idx, ctor)
             }
-            Value::Rigid { .. } | Value::Unfold { .. } => self.proj_extend_spine(ty_name, idx, v),
+            Value::Rigid { .. } | Value::Unfold { .. } => self.vals_mut().proj(v, ty_name, idx),
             _ => reject!("do_proj: not a neutral"),
-        }
-    }
-
-    fn proj_extend_spine(&mut self, ty_name: NameId, idx: u16, v: V) -> V {
-        match self.val(v) {
-            Value::Rigid { spine, .. } | Value::Unfold { spine, .. } => {
-                self.vals_mut().proj(spine, ty_name, idx)
-            }
-            _ => unreachable!(),
         }
     }
 
@@ -97,9 +99,15 @@ impl<'x> TypeChecker<'x, '_> {
         if ind_name != ty_name {
             return None;
         }
-        let ind = self.env.get_structure(ind_name, true)?;
-        let params = args.get(..usize::from(ind.num_params))?;
-        let ctor = self.env.get_constructor(ind.all_ctor_names[0])?;
+        let ind = self.env.get_inductive(ind_name)?;
+        let [ctor_name] = &*ind.all_ctor_names else {
+            return None;
+        };
+        if args.len() != usize::from(ind.num_params) + usize::from(ind.num_indices) {
+            return None;
+        }
+        let params = &args[..usize::from(ind.num_params)];
+        let ctor = self.env.get_constructor(*ctor_name)?;
         let ty = self.eval_inst(ctor.info.ty, ctor.info.uparams, levels);
         Some(self.projection_type(depth, struct_value, ty_name, idx, ty, params, false))
     }
@@ -146,7 +154,7 @@ impl<'x> TypeChecker<'x, '_> {
     pub(crate) fn force_all(&mut self, depth: u32, v: V) -> V {
         if !matches!(
             self.vals().kind(v),
-            VT::Unfold | VT::Const(ConstKind::Recursor | ConstKind::Quot)
+            VT::Proof | VT::Unfold | VT::Const(ConstKind::Recursor | ConstKind::Quot)
         ) {
             return v;
         }
@@ -173,14 +181,9 @@ impl<'x> TypeChecker<'x, '_> {
         let mut steps = 0u32;
         let mut waiting = Vec::new();
         let result = 'done: loop {
-            while let Value::Unfold { .. } = self.val(cur) {
-                let next = self.unfold_value(depth, cur);
-                if next == cur {
-                    break;
-                }
-                steps += 1;
-                cur = next;
-            }
+            let head = self.strip_head(depth, cur);
+            steps += u32::from(cur != head);
+            cur = head;
             match self.iota_step(depth, cur, true) {
                 ForceStep::Reduced(next) => {
                     steps += 1;
@@ -265,7 +268,9 @@ impl<'x> TypeChecker<'x, '_> {
             return ForceStep::Done;
         };
         let Some(args) = self.vals().spine_apps(v) else {
-            return ForceStep::Done;
+            let result = self.reduce_projected(depth, v);
+            self.vals_mut().set_step(v, result.unwrap_or(v));
+            return result.map_or(ForceStep::Done, ForceStep::Reduced);
         };
         let idx = match rule {
             Eliminator::Rec(rec, _) => rec.major_idx(),
@@ -274,10 +279,10 @@ impl<'x> TypeChecker<'x, '_> {
         let Some(&raw) = args.get(idx) else {
             return ForceStep::Done;
         };
+        let raw = self.representative(depth, raw);
         if let Eliminator::Rec(rec, levels) = rule
-            && rec.is_k
-            && let Some(ctor) = self.try_k_reduce(depth, raw, rec)
-            && let Some(r) = self.fire_recursor(depth, rec, levels, &args, ctor)
+            && rec.rec_rules.len() == 1
+            && let Some(r) = self.fire_recursor(depth, rec, levels, &args, raw)
         {
             self.vals_mut().set_step(v, r);
             return ForceStep::Reduced(r);
@@ -299,10 +304,30 @@ impl<'x> TypeChecker<'x, '_> {
         result.map_or(ForceStep::Done, ForceStep::Reduced)
     }
 
+    fn reduce_projected(&mut self, depth: u32, mut v: V) -> Option<V> {
+        let mut suffix = smallvec::SmallVec::<[Elim; 4]>::new();
+        while self.vals().has_proj(v) {
+            let Spine::Snoc { prev, elim } = self.vals().spine(v) else {
+                unreachable!()
+            };
+            suffix.push(elim);
+            v = prev;
+        }
+        let mut cur = self.iota_value(depth, v)?;
+        for elim in suffix.into_iter().rev() {
+            cur = match elim {
+                Elim::App(a) => self.apply(depth, cur, a),
+                Elim::Proj(name, idx) => self.do_proj(depth, name, idx, cur),
+            };
+        }
+        Some(cur)
+    }
+
     fn strip_head(&mut self, depth: u32, v: V) -> V {
         let mut cur = v;
         loop {
             match self.val(cur) {
+                Value::Proof { .. } => cur = self.representative(depth, cur),
                 Value::Unfold { .. } => {
                     let next = self.unfold_value(depth, cur);
                     if next == cur {
@@ -454,9 +479,11 @@ impl<'x> TypeChecker<'x, '_> {
         let major = self
             .major_to_ctor(depth, major)
             .or_else(|| self.try_k_reduce(depth, major, rec))
-            .or_else(|| self.try_struct_eta_reduce(depth, major, rec))
             .unwrap_or(major);
-        let (ctor_name, ctor_args) = self.vals().as_ctor_app(major)?;
+        let (ctor_name, ctor_args) = self
+            .vals()
+            .as_ctor_app(major)
+            .or_else(|| self.eta_fields(major, rec))?;
         let rec_rule = rec
             .rec_rules
             .iter()
@@ -513,48 +540,18 @@ impl<'x> TypeChecker<'x, '_> {
         self.apply_many(depth, result, &args[major_idx + 1..])
     }
 
-    fn try_struct_eta_reduce(&mut self, depth: u32, major: V, rec: &RecursorData) -> Option<V> {
-        if !self.vals().is_neutral(major) {
+    fn eta_fields(&mut self, major: V, rec: &RecursorData) -> Option<(NameId, SpineArgs)> {
+        let [rule] = &*rec.rec_rules else { return None };
+        if !rec.large_elim || rec.num_indices != 0 || !self.vals().is_neutral(major) {
             return None;
         }
-        let rec_induct = rec.get_major_induct(&self.ctx)?;
-        if !self.can_be_struct_memo(rec_induct) {
-            return None;
-        }
-        memo!(
-            self.tc_cache.struct_eta_cache,
-            (major, rec_induct),
-            self.try_struct_eta_reduce_uncached(depth, major, rec, rec_induct)
-        )
-    }
-
-    fn try_struct_eta_reduce_uncached(
-        &mut self,
-        depth: u32,
-        major: V,
-        rec: &RecursorData,
-        rec_induct: NameId,
-    ) -> Option<V> {
-        let major_ty = self.value_type(depth, major);
-        let major_ty_f = self.force_all(depth, major_ty);
-        let (ty_name, ty_levels, ty_args) = self.vals().as_inductive_app(major_ty_f)?;
-        if ty_name != rec_induct {
-            return None;
-        }
-        let ind = self.env.get_inductive(ty_name)?;
-        let ctor_name = ind.all_ctor_names[0];
-        let ctor_data = self.env.get_constructor(ctor_name)?;
-        let num_fields = ctor_data.num_fields;
-        let np = usize::from(rec.num_params);
-        let mut new_ctor = self.mk_head_hc(RigidHead::Const(ConstKind::Ctor, ctor_name, ty_levels));
-        for a in ty_args.iter().take(np).copied() {
-            new_ctor = self.apply(depth, new_ctor, a);
-        }
-        for i in 0..num_fields {
-            let proj = self.do_proj(depth, ty_name, i, major);
-            new_ctor = self.apply(depth, new_ctor, proj);
-        }
-        Some(new_ctor)
+        let ctor = self.env.get_constructor(rule.ctor_name)?;
+        let name = ctor.inductive_name;
+        self.env.get_structure(name)?;
+        let fields = (0..ctor.num_fields)
+            .map(|i| self.vals_mut().proj(major, name, i))
+            .collect();
+        Some((rule.ctor_name, fields))
     }
 
     fn try_k_reduce(&mut self, depth: u32, major: V, rec: &RecursorData) -> Option<V> {

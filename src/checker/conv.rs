@@ -3,14 +3,11 @@
 
 use crate::checker::cache::Probe;
 use crate::checker::env::{Declar, ReducibilityHint};
-use crate::checker::relevance::{MAX_TRACKED, Sig, app_prefix_len};
 use crate::checker::tc::TypeChecker;
 use crate::checker::value::{
-    ConstKind, E, EMPTY_ENV, Elim, EnvView, RigidHead, S, Spine, UnfoldHead, V, VT, Value,
+    ConstKind, E, EMPTY_ENV, Elim, EnvView, Fibre, RigidHead, S, Spine, UnfoldHead, V, VT, Value,
 };
-use crate::term::id::{ExprId, LevelId, LevelsId, NameId};
-
-type ProbePairs = smallvec::SmallVec<[(V, V); 8]>;
+use crate::term::id::{ExprId, LevelId, NameId};
 
 #[derive(Clone, Copy)]
 enum Side {
@@ -24,9 +21,6 @@ impl TypeChecker<'_, '_> {
         let env = EMPTY_ENV;
         let vx = self.eval(depth, env, x);
         let vy = self.eval(depth, env, y);
-        if self.try_proof_irrel_at(depth, vx, vy) {
-            return true;
-        }
         self.conv_types_at(depth, vx, vy)
     }
 
@@ -42,13 +36,6 @@ impl TypeChecker<'_, '_> {
             || self
                 .with_probe(Probe::Unlimited, |s| s.unify_general(depth, a, b))
                 .0
-    }
-
-    pub(crate) fn def_eq_at(&mut self, depth: u32, vx: V, vy: V) -> bool {
-        self.with_probe(Probe::Unlimited, |s| {
-            s.try_proof_irrel_at(depth, vx, vy) || s.unify(depth, vx, vy)
-        })
-        .0
     }
 
     #[inline]
@@ -140,7 +127,7 @@ impl TypeChecker<'_, '_> {
                     head: RigidHead::BVar(b, _),
                     spine: sy,
                 },
-            ) => a == b && self.unify_spine(depth, sx, sy, Sig::ALL_RELEVANT, 0),
+            ) => a == b && self.unify_spine(depth, sx, sy, false),
             (
                 Value::Rigid {
                     head: RigidHead::Const(kx, nx, lx),
@@ -153,13 +140,12 @@ impl TypeChecker<'_, '_> {
             ) if kx == ky => {
                 let heads_match = nx == ny && self.ctx.eq_antisymm_many(lx, ly);
                 if matches!(kx, ConstKind::Recursor | ConstKind::Quot) {
-                    return self.unify_iota(depth, t, t2, heads_match, nx, lx, sx, sy);
+                    return self.unify_iota(depth, t, t2, heads_match);
                 }
                 if !heads_match {
                     return false;
                 }
-                let (sig, limit) = self.head_spine_sig(nx, lx, sx, sy);
-                self.unify_spine(depth, sx, sy, sig, limit)
+                self.unify_spine(depth, sx, sy, false)
             }
 
             (
@@ -226,19 +212,8 @@ impl TypeChecker<'_, '_> {
                 },
             ) => {
                 let heads_match = nx == ny && self.ctx.eq_antisymm_many(lx, ly);
-                let (sig, limit) = if heads_match {
-                    self.head_spine_sig(nx, lx, sx, sy)
-                } else {
-                    (Sig::ALL_RELEVANT, 0)
-                };
-                if heads_match && self.spine_probe(depth, sx, sy, sig, limit) {
-                    return true;
-                }
-                if self.try_proof_irrel_at(depth, t, t2) {
-                    return true;
-                }
                 if heads_match {
-                    return self.unfold_pair(depth, t, t2);
+                    return self.unify_spine(depth, sx, sy, true) || self.unfold_pair(depth, t, t2);
                 }
                 let lh = self.unfold_hint(nx);
                 let rh = self.unfold_hint(ny);
@@ -250,14 +225,8 @@ impl TypeChecker<'_, '_> {
                     self.unfold_pair(depth, t, t2)
                 }
             }
-            (Value::Unfold { .. }, _) => {
-                self.try_proof_irrel_at(depth, t, t2)
-                    || self.unfold_ordered(depth, t, t2, Side::Left, false)
-            }
-            (_, Value::Unfold { .. }) => {
-                self.try_proof_irrel_at(depth, t, t2)
-                    || self.unfold_ordered(depth, t, t2, Side::Right, false)
-            }
+            (Value::Unfold { .. }, _) => self.unfold_ordered(depth, t, t2, Side::Left, false),
+            (_, Value::Unfold { .. }) => self.unfold_ordered(depth, t, t2, Side::Right, false),
 
             (
                 Value::Rigid {
@@ -266,9 +235,6 @@ impl TypeChecker<'_, '_> {
                 },
                 _,
             ) => {
-                if self.try_proof_irrel_at(depth, t, t2) {
-                    return true;
-                }
                 if let Some(v1) = self.iota_value(depth, t) {
                     return self.unify(depth, v1, t2);
                 }
@@ -288,9 +254,6 @@ impl TypeChecker<'_, '_> {
                     ..
                 },
             ) => {
-                if self.try_proof_irrel_at(depth, t, t2) {
-                    return true;
-                }
                 if let Some(v2) = self.iota_value(depth, t2) {
                     return self.unify(depth, t, v2);
                 }
@@ -301,46 +264,46 @@ impl TypeChecker<'_, '_> {
         }
     }
 
-    fn probe_pairs(&self, sx: S, sy: S, sig: Sig, limit: u32) -> Option<ProbePairs> {
-        let vals = self.vals();
-        let len = vals.spine_len(sx);
-        if len != vals.spine_len(sy) {
-            return None;
+    fn unify_spine(&mut self, depth: u32, mut x: S, mut y: S, speculative: bool) -> bool {
+        if self.vals().spine_len(x) != self.vals().spine_len(y) {
+            return false;
         }
-        let elims = vals.elims_rev(sx).zip(vals.elims_rev(sy));
-        let mut out = ProbePairs::new();
-        for (idx, (ea, eb)) in (0..len).rev().zip(elims) {
-            match (ea, eb) {
-                (Elim::App(va), Elim::App(vb)) => {
-                    if !(idx < limit && sig.arg_is_ignorable(idx)) {
-                        out.push((va, vb));
+        let mut args = smallvec::SmallVec::<[(V, V, V); 8]>::new();
+        while x != y {
+            match (self.vals().spine(x), self.vals().spine(y)) {
+                (Spine::Empty, Spine::Empty) => break,
+                (Spine::Snoc { prev: f, elim: a }, Spine::Snoc { prev: g, elim: b }) => {
+                    if a != b {
+                        let (Elim::App(u), Elim::App(v)) = (a, b) else {
+                            return false;
+                        };
+                        args.push((f, u, v));
                     }
+                    x = f;
+                    y = g;
                 }
-                _ if ea == eb => {}
-                _ => return None,
+                _ => return false,
             }
         }
-        Some(out)
-    }
-
-    fn spine_probe(&mut self, depth: u32, sx: S, sy: S, sig: Sig, limit: u32) -> bool {
-        if sx == sy {
+        let Some(&(last, _, _)) = args.first() else {
             return true;
-        }
-        if self.tc_cache.probe != Probe::Unlimited {
-            return self.unify_spine(depth, sx, sy, sig, limit);
-        }
-        let Some(pairs) = self.probe_pairs(sx, sy, sig, limit) else {
-            return false;
         };
+        let domains = self.telescope(last);
         let mut decided = true;
-        for &(va, vb) in pairs.iter().rev() {
-            match self.with_probe(Probe::Remaining(Self::PROBE_CAP), |tc| {
-                tc.unify(depth, va, vb)
-            }) {
-                (_, Probe::Exhausted) => decided = false,
-                (false, _) => return false,
-                (true, _) => {}
+        for (f, u, v) in args.into_iter().rev() {
+            if self.argument_fibre(depth, f, domains) == Fibre::Proof {
+                continue;
+            }
+            if speculative && self.tc_cache.probe == Probe::Unlimited {
+                match self.with_probe(Probe::Remaining(Self::PROBE_CAP), |tc| {
+                    tc.unify(depth, u, v)
+                }) {
+                    (_, Probe::Exhausted) => decided = false,
+                    (false, _) => return false,
+                    (true, _) => {}
+                }
+            } else if !self.unify(depth, u, v) {
+                return false;
             }
         }
         decided
@@ -382,26 +345,8 @@ impl TypeChecker<'_, '_> {
         self.unify(depth, v1, v2)
     }
 
-    fn unify_iota(
-        &mut self,
-        depth: u32,
-        t: V,
-        t2: V,
-        heads_match: bool,
-        name: NameId,
-        levels: LevelsId,
-        sx: S,
-        sy: S,
-    ) -> bool {
-        let (sig, limit) = if heads_match {
-            self.head_spine_sig(name, levels, sx, sy)
-        } else {
-            (Sig::ALL_RELEVANT, 0)
-        };
-        if heads_match && self.spine_probe(depth, sx, sy, sig, limit) {
-            return true;
-        }
-        if self.try_proof_irrel_at(depth, t, t2) {
+    fn unify_iota(&mut self, depth: u32, t: V, t2: V, heads_match: bool) -> bool {
+        if heads_match && self.unify_spine(depth, t, t2, true) {
             return true;
         }
         let v1 = self.iota_or_self(depth, t);
@@ -410,7 +355,7 @@ impl TypeChecker<'_, '_> {
         if progressed {
             return self.unify(depth, v1, v2);
         }
-        heads_match && self.unify_spine(depth, sx, sy, sig, limit)
+        heads_match && self.unify_spine(depth, t, t2, false)
     }
 
     fn iota_or_self(&mut self, depth: u32, v: V) -> V {
@@ -424,75 +369,7 @@ impl TypeChecker<'_, '_> {
         }
     }
 
-    #[inline]
-    fn head_spine_sig(&mut self, name: NameId, levels: LevelsId, sx: S, sy: S) -> (Sig, u32) {
-        let sig = self.sig_of(name, levels);
-        if !sig.masks_any_arg() {
-            return (Sig::ALL_RELEVANT, 0);
-        }
-        (
-            sig,
-            app_prefix_len(self.vals(), sx).min(app_prefix_len(self.vals(), sy)),
-        )
-    }
-
-    fn unify_spine(&mut self, depth: u32, sx: S, sy: S, sig: Sig, limit: u32) -> bool {
-        if sx == sy {
-            return true;
-        }
-        match (self.vals().spine(sx), self.vals().spine(sy)) {
-            (Spine::Empty, Spine::Empty) => true,
-            (
-                Spine::Snoc {
-                    prev: pa, elim: ea, ..
-                },
-                Spine::Snoc {
-                    prev: pb, elim: eb, ..
-                },
-            ) => {
-                if !self.unify_spine(depth, pa, pb, sig, limit) {
-                    return false;
-                }
-                match (ea, eb) {
-                    (Elim::App(va), Elim::App(vb)) => {
-                        let idx = self.vals().spine_len(pa);
-                        if idx < limit && sig.arg_is_ignorable(idx) {
-                            return true;
-                        }
-                        self.unify(depth, va, vb)
-                    }
-                    _ => ea == eb,
-                }
-            }
-            _ => false,
-        }
-    }
-
-    fn statically_not_proof(&mut self, v: V) -> bool {
-        let (name, levels, spine) = match self.val(v) {
-            Value::Rigid {
-                head: RigidHead::Const(_, n, ls),
-                spine,
-            } => (n, ls, spine),
-            Value::Unfold {
-                head: UnfoldHead { name, levels },
-                spine,
-                ..
-            } => (name, levels, spine),
-            _ => return false,
-        };
-        let k = self.vals().spine_len(spine);
-        if k >= MAX_TRACKED || self.vals().has_proj(spine) {
-            return false;
-        }
-        let sig = self.sig_of(name, levels);
-        sig.result_is_not_proof(k)
-    }
-
     fn unify_cold(&mut self, depth: u32, x: V, y: V) -> bool {
-        if self.try_proof_irrel_at(depth, x, y) {
-            return true;
-        }
         match (self.val(x), self.val(y)) {
             (Value::Lam { body, .. }, _) if self.vals().kind(y) != VT::Lam => {
                 let domain = self.lam_domain(depth, x);
@@ -545,60 +422,6 @@ impl TypeChecker<'_, '_> {
         }
     }
 
-    fn try_proof_irrel_at(&mut self, depth: u32, x: V, y: V) -> bool {
-        if self.vals().kind(x) == VT::Lam || self.vals().kind(y) == VT::Lam {
-            return self.try_proof_irrel_lam(depth, x, y);
-        }
-        if !self.vals().is_neutral(x) {
-            return false;
-        }
-        if !self.vals().is_neutral(y) {
-            return false;
-        }
-        if self.statically_not_proof(x) || self.statically_not_proof(y) {
-            return false;
-        }
-        let tx = self.value_type(depth, x);
-        if !self.is_prop_type(depth, tx) {
-            return false;
-        }
-        let ty = self.value_type(depth, y);
-        if !self.is_prop_type(depth, ty) {
-            return false;
-        }
-        self.conv_types_at(depth, tx, ty)
-    }
-
-    pub(crate) fn is_prop_type(&mut self, depth: u32, t: V) -> bool {
-        let Some(level) = self.level_of_type(depth, t) else {
-            crate::outcome::reject!("expected a sort")
-        };
-        self.ctx.is_always_zero(level)
-    }
-
-    fn try_proof_irrel_lam(&mut self, depth: u32, x: V, y: V) -> bool {
-        if matches!(
-            (self.val(x), self.val(y)),
-            (Value::Lam { .. }, Value::Lam { .. })
-        ) {
-            let dx = self.lam_domain(depth, x);
-            let dy = self.lam_domain(depth, y);
-            if !self.unify(depth, dx, dy) {
-                return false;
-            }
-        }
-        let lam_side = match (self.val(x), self.val(y)) {
-            (Value::Lam { .. }, _) => x,
-            (_, Value::Lam { .. }) => y,
-            _ => return false,
-        };
-        let domain = self.lam_domain(depth, lam_side);
-        let fresh = self.mk_bvar_hc(depth, domain);
-        let xb = self.apply(depth + 1, x, fresh);
-        let yb = self.apply(depth + 1, y, fresh);
-        self.try_proof_irrel_at(depth + 1, xb, yb)
-    }
-
     fn try_eta_struct_v(&mut self, depth: u32, ind_name: NameId, x: V, y: V) -> bool {
         let Value::Rigid {
             head: RigidHead::Const(ConstKind::Ctor, yname, _),
@@ -614,22 +437,36 @@ impl TypeChecker<'_, '_> {
         if inductive_name != ind_name {
             return false;
         }
-        let yargs = match self.vals().spine_apps(yspine) {
-            Some(v) if v.len() == usize::from(num_params) + usize::from(num_fields) => v,
-            _ => return false,
-        };
-        for i in 0..num_fields {
-            let proj = self.do_proj(depth, ind_name, i, x);
-            let rhs = yargs[usize::from(num_params) + usize::from(i)];
-            if !self.unify(depth, proj, rhs) {
+        if self.vals().spine_len(yspine) != u32::from(num_params) + u32::from(num_fields) {
+            return false;
+        }
+        let mut fields = smallvec::SmallVec::<[(V, V); 8]>::new();
+        let mut cur = yspine;
+        for _ in 0..num_fields {
+            let Spine::Snoc {
+                prev,
+                elim: Elim::App(arg),
+            } = self.vals().spine(cur)
+            else {
                 return false;
+            };
+            fields.push((prev, arg));
+            cur = prev;
+        }
+        let domains = self.telescope(yspine);
+        for (i, (prefix, rhs)) in (0..num_fields).zip(fields.into_iter().rev()) {
+            if self.argument_fibre(depth, prefix, domains) == Fibre::Data {
+                let proj = self.do_proj(depth, ind_name, i, x);
+                if !self.unify(depth, proj, rhs) {
+                    return false;
+                }
             }
         }
         true
     }
 
     fn is_unit_inductive(&self, ind_name: NameId) -> bool {
-        let Some(ind) = self.env.get_structure(ind_name, false) else {
+        let Some(ind) = self.env.get_structure(ind_name) else {
             return false;
         };
         let Some(ctor) = self.env.get_constructor(ind.all_ctor_names[0]) else {
@@ -715,38 +552,31 @@ impl TypeChecker<'_, '_> {
 
     pub(crate) fn level_of_type(&mut self, depth: u32, ty: V) -> Option<LevelId> {
         match self.val(ty) {
-            Value::Sort { level, .. } => {
-                let s = self.ctx.succ(level);
-                Some(self.ctx.simplify(s))
-            }
+            Value::Sort { level } => Some(self.ctx.succ(level)),
             Value::Pi { domain, body, .. } => {
                 let l_dom = self.level_of_type(depth, domain)?;
                 let fresh = self.mk_bvar_hc(depth, domain);
                 let cod = self.apply_closure(depth + 1, body, fresh, Some(domain));
                 let cod_f = self.force_all(depth + 1, cod);
                 let l_cod = self.level_of_type(depth + 1, cod_f)?;
-                let l = self.ctx.imax(l_dom, l_cod);
-                Some(self.ctx.simplify(l))
+                Some(self.ctx.imax(l_dom, l_cod))
             }
             neutral @ (Value::Rigid { .. } | Value::Unfold { .. }) => {
                 if let Value::Rigid {
-                    head: RigidHead::Const(_, name, levels),
+                    head: RigidHead::Const(ConstKind::Inductive, name, levels),
                     spine,
                 } = neutral
-                    && !self.env.has_temp_ext()
                     && !self.vals().has_proj(spine)
-                    && let Some(template) = self.template(name)
-                    && let Some(level) = template.sort_level(
-                        &mut self.ctx,
-                        levels,
-                        self.tc_cache.vals.spine_len(spine),
-                    )
+                    && let Some(ind) = self.env.get_inductive(name)
+                    && self.vals().spine_len(spine)
+                        == u32::from(ind.num_params) + u32::from(ind.num_indices)
+                    && let Some(level) = ind.sort
                 {
-                    return Some(level);
+                    return Some(self.ctx.subst_level(level, ind.info.uparams, levels));
                 }
                 let t = self.value_type(depth, ty);
                 match self.force_all_val(depth, t) {
-                    Value::Sort { level } => Some(self.ctx.simplify(level)),
+                    Value::Sort { level } => Some(level),
                     _ => None,
                 }
             }

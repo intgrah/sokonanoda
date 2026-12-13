@@ -62,6 +62,10 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
             self.tc_cache.ind_occ_cache,
             v,
             match self.val(v) {
+                Value::Proof { .. } => {
+                    let term = self.representative(depth, v);
+                    self.value_has_ind_occ(depth, term, haystack)
+                }
                 Value::Sort { .. } | Value::NatLit { .. } | Value::StrLit { .. } => false,
                 Value::Rigid { head, spine, .. } => {
                     let head_hit = match head {
@@ -175,7 +179,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
                 reject!("constructor type has fewer binders than the block parameters")
             };
             let expected = self.eval(depth, env, st.local_params[i]);
-            ensure!(self.def_eq_at(depth, domain, expected), "def_eq failed");
+            ensure!(self.conv_types_at(depth, domain, expected), "def_eq failed");
             let fresh = self.mk_bvar_hc(depth, domain);
             env = self.env_extend(env, fresh);
             cur = self.apply_closure(depth + 1, body, fresh, Some(domain));
