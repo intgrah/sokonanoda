@@ -910,13 +910,6 @@ impl Vals {
         ElimsRev { vals: self, cur: s }
     }
 
-    pub fn spine_to_vec(&self, s: S) -> smallvec::SmallVec<[Elim; 16]> {
-        let mut out = smallvec::SmallVec::with_capacity(self.spine_len(s) as usize);
-        out.extend(self.elims_rev(s));
-        out.reverse();
-        out
-    }
-
     pub fn spine_get(&self, s: S, i: usize) -> Option<Elim> {
         let steps = (self.spine_len(s) as usize).checked_sub(i + 1)?;
         self.elims_rev(s).nth(steps)

@@ -5,7 +5,7 @@ use super::InductiveCheckState;
 use crate::checker::cache::memo;
 use crate::checker::context::TcCtx;
 use crate::checker::tc::TypeChecker;
-use crate::checker::value::{Closure, EMPTY_ENV, Elim, RigidHead, S, SpineArgs, V, Value};
+use crate::checker::value::{Closure, EMPTY_ENV, Elim, RigidHead, S, Spine, SpineArgs, V, Value};
 use crate::outcome::{ensure, reject};
 use crate::term::expr::Expr::{App, Const, Pi, Var};
 use crate::term::hash::FxHashSet;
@@ -89,12 +89,16 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
             }
         )
     }
-    fn spine_has_ind_occ(&mut self, depth: u32, spine: S, haystack: &[ExprId]) -> bool {
-        let elims = self.vals().spine_to_vec(spine);
-        elims
-            .iter()
-            .rev()
-            .any(|&elim| matches!(elim, Elim::App(a) if self.value_has_ind_occ(depth, a, haystack)))
+    fn spine_has_ind_occ(&mut self, depth: u32, mut spine: S, haystack: &[ExprId]) -> bool {
+        while let Spine::Snoc { prev, elim } = self.vals().spine(spine) {
+            if let Elim::App(a) = elim
+                && self.value_has_ind_occ(depth, a, haystack)
+            {
+                return true;
+            }
+            spine = prev;
+        }
+        false
     }
     fn closure_has_ind_occ(&mut self, depth: u32, clo: &Closure, haystack: &[ExprId]) -> bool {
         if has_ind_occ(&self.ctx, clo.body, haystack) {
