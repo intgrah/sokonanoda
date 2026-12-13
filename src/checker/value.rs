@@ -84,17 +84,23 @@ pub struct Closure {
 #[derive(Debug, Clone, Copy)]
 pub enum RigidHead {
     BVar(u32, V),
-    Axiom(NameId, LevelsId),
-    Ctor(NameId, LevelsId),
-    Recursor(NameId, LevelsId),
-    QuotConst(NameId, LevelsId),
-    Inductive(NameId, LevelsId),
+    Const(ConstKind, NameId, LevelsId),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConstKind {
+    Axiom,
+    Ctor,
+    Recursor,
+    Quot,
+    Inductive,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub(crate) enum KeyTag {
-    Sort = 1,
+    Dummy,
+    Sort,
     NatLit,
     StrLit,
     BVar,
@@ -116,16 +122,23 @@ impl KeyTag {
     }
 }
 
-impl RigidHead {
+impl VT {
     #[inline]
     pub(crate) fn tag(self) -> KeyTag {
         match self {
-            RigidHead::BVar(..) => KeyTag::BVar,
-            RigidHead::Axiom(..) => KeyTag::Axiom,
-            RigidHead::Ctor(..) => KeyTag::Ctor,
-            RigidHead::Recursor(..) => KeyTag::Recursor,
-            RigidHead::QuotConst(..) => KeyTag::QuotConst,
-            RigidHead::Inductive(..) => KeyTag::Inductive,
+            VT::Dummy => KeyTag::Dummy,
+            VT::Sort => KeyTag::Sort,
+            VT::NatLit => KeyTag::NatLit,
+            VT::StrLit => KeyTag::StrLit,
+            VT::BVar => KeyTag::BVar,
+            VT::Const(ConstKind::Axiom) => KeyTag::Axiom,
+            VT::Const(ConstKind::Ctor) => KeyTag::Ctor,
+            VT::Const(ConstKind::Recursor) => KeyTag::Recursor,
+            VT::Const(ConstKind::Quot) => KeyTag::QuotConst,
+            VT::Const(ConstKind::Inductive) => KeyTag::Inductive,
+            VT::Unfold => KeyTag::Unfold,
+            VT::Lam => KeyTag::Lam,
+            VT::Pi => KeyTag::Pi,
         }
     }
 }
@@ -143,11 +156,6 @@ pub enum Elim {
 }
 
 impl Elim {
-    #[inline]
-    pub fn proj(ty_name: NameId, idx: u16) -> Self {
-        Elim::Proj(ty_name, idx)
-    }
-
     #[inline]
     pub fn is_app(self) -> bool {
         matches!(self, Elim::App(_))
@@ -185,18 +193,13 @@ pub enum Value {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
 pub(crate) enum VT {
     Dummy,
     Sort,
     NatLit,
     StrLit,
     BVar,
-    Axiom,
-    Ctor,
-    Recursor,
-    QuotConst,
-    Inductive,
+    Const(ConstKind),
     Unfold,
     Lam,
     Pi,
@@ -326,8 +329,6 @@ pub(crate) enum EnvView {
         rest: Option<E>,
     },
 }
-
-pub(crate) type SpineProjs = smallvec::SmallVec<[(usize, NameId, u16); 2]>;
 
 pub(crate) const FAR: u64 = FAR_VARS;
 pub(crate) const NEAR: u32 = NEAR_VARS as u32;
@@ -516,31 +517,10 @@ impl Vals {
                 let (_, a, b) = head(self);
                 rigid(RigidHead::BVar(a, VId(b)))
             }
-            VT::Axiom => {
+            VT::Const(kind) => {
                 let (_, a, b) = head(self);
-                rigid(RigidHead::Axiom(NameId::from_raw(a), LevelsId::from_raw(b)))
-            }
-            VT::Ctor => {
-                let (_, a, b) = head(self);
-                rigid(RigidHead::Ctor(NameId::from_raw(a), LevelsId::from_raw(b)))
-            }
-            VT::Recursor => {
-                let (_, a, b) = head(self);
-                rigid(RigidHead::Recursor(
-                    NameId::from_raw(a),
-                    LevelsId::from_raw(b),
-                ))
-            }
-            VT::QuotConst => {
-                let (_, a, b) = head(self);
-                rigid(RigidHead::QuotConst(
-                    NameId::from_raw(a),
-                    LevelsId::from_raw(b),
-                ))
-            }
-            VT::Inductive => {
-                let (_, a, b) = head(self);
-                rigid(RigidHead::Inductive(
+                rigid(RigidHead::Const(
+                    kind,
                     NameId::from_raw(a),
                     LevelsId::from_raw(b),
                 ))
@@ -586,39 +566,18 @@ impl Vals {
     #[inline(always)]
     pub(crate) fn is_inert_neutral(&self, v: V) -> bool {
         let n = self.node(v);
-        matches!(
-            n.kind,
-            VT::BVar
-                | VT::Axiom
-                | VT::Ctor
-                | VT::Recursor
-                | VT::QuotConst
-                | VT::Inductive
-                | VT::Unfold
-        ) && n.flags & HEAD_ACTIVE == 0
+        matches!(n.kind, VT::BVar | VT::Const(_) | VT::Unfold) && n.flags & HEAD_ACTIVE == 0
     }
 
     #[inline(always)]
     pub(crate) fn is_neutral(&self, v: V) -> bool {
-        matches!(
-            self.node(v).kind,
-            VT::BVar
-                | VT::Axiom
-                | VT::Ctor
-                | VT::Recursor
-                | VT::QuotConst
-                | VT::Inductive
-                | VT::Unfold
-        )
+        matches!(self.node(v).kind, VT::BVar | VT::Const(_) | VT::Unfold)
     }
 
     #[inline(always)]
     pub(crate) fn head_name(&self, v: V) -> NameId {
         let n = self.node(v);
-        debug_assert!(matches!(
-            n.kind,
-            VT::Axiom | VT::Ctor | VT::Recursor | VT::QuotConst | VT::Inductive | VT::Unfold
-        ));
+        debug_assert!(matches!(n.kind, VT::Const(_) | VT::Unfold));
         NameId::from_raw(self.node(spine_head(v, n)).a)
     }
 
@@ -749,11 +708,7 @@ impl Vals {
                 kmix(kmix(KeyTag::BVar.u64(), u64::from(lvl)), self.digest(ty)),
                 false,
             ),
-            RigidHead::Axiom(n, ls)
-            | RigidHead::Ctor(n, ls)
-            | RigidHead::Recursor(n, ls)
-            | RigidHead::QuotConst(n, ls)
-            | RigidHead::Inductive(n, ls) => (const_key(head.tag(), n, ls), true),
+            RigidHead::Const(kind, n, ls) => (const_key(VT::Const(kind).tag(), n, ls), true),
         }
     }
 
@@ -916,36 +871,23 @@ impl Vals {
     }
 
     pub(crate) fn spine_apps(&self, s: S) -> Option<SpineArgs> {
-        (!self.has_proj(s)).then(|| self.spine_split(s).0)
-    }
-
-    pub(crate) fn spine_split(&self, s: S) -> (SpineArgs, SpineProjs) {
-        let len = self.spine_len(s) as usize;
-        let mut args: SpineArgs = smallvec::smallvec![DUMMY; len];
-        let mut projs = SpineProjs::new();
-        let mut i = len;
+        if self.has_proj(s) {
+            return None;
+        }
+        let mut args = SpineArgs::with_capacity(self.spine_len(s) as usize);
         let mut cur = self.node(s);
-        while is_spine(cur) {
-            if cur.flags & IS_APP != 0 {
-                i -= 1;
-                args[i] = VId(cur.b);
-            } else {
-                projs.push((i, NameId::from_raw(cur.b), cur.loose));
-            }
+        while cur.flags & IS_APP != 0 {
+            args.push(VId(cur.b));
             cur = self.node(VId(cur.a));
         }
-        args.drain(..i);
-        for p in &mut projs {
-            p.0 -= i;
-        }
-        projs.reverse();
-        (args, projs)
+        args.reverse();
+        Some(args)
     }
 
     pub(crate) fn as_inductive_app(&self, v: V) -> Option<(NameId, LevelsId, SpineArgs)> {
         match self.val(v) {
             Value::Rigid {
-                head: RigidHead::Inductive(n, ls),
+                head: RigidHead::Const(ConstKind::Inductive, n, ls),
                 spine,
             } => Some((n, ls, self.spine_apps(spine)?)),
             _ => None,
@@ -955,7 +897,7 @@ impl Vals {
     pub(crate) fn as_ctor_app(&self, v: V) -> Option<(NameId, SpineArgs)> {
         match self.val(v) {
             Value::Rigid {
-                head: RigidHead::Ctor(name, _),
+                head: RigidHead::Const(ConstKind::Ctor, name, _),
                 spine,
             } => Some((name, self.spine_apps(spine)?)),
             _ => None,
@@ -963,7 +905,7 @@ impl Vals {
     }
 
     fn intern(&mut self, node: VNode) -> V {
-        let w0 = node.kind as u64
+        let w0 = node.kind.tag().u64()
             | (u64::from(node.flags) << 8)
             | (u64::from(node.loose) << 16)
             | (u64::from(node.a) << 32);
@@ -988,11 +930,7 @@ impl Vals {
     pub(crate) fn mk_head(&mut self, head: RigidHead, active: bool) -> V {
         let (kind, a, b, flags) = match head {
             RigidHead::BVar(lvl, ty) => (VT::BVar, lvl, ty.0, HAS_BVAR),
-            RigidHead::Axiom(n, ls) => (VT::Axiom, n.raw(), ls.raw(), 0),
-            RigidHead::Ctor(n, ls) => (VT::Ctor, n.raw(), ls.raw(), 0),
-            RigidHead::Recursor(n, ls) => (VT::Recursor, n.raw(), ls.raw(), 0),
-            RigidHead::QuotConst(n, ls) => (VT::QuotConst, n.raw(), ls.raw(), 0),
-            RigidHead::Inductive(n, ls) => (VT::Inductive, n.raw(), ls.raw(), 0),
+            RigidHead::Const(kind, n, ls) => (VT::Const(kind), n.raw(), ls.raw(), 0),
         };
         let flags = if active { flags | HEAD_ACTIVE } else { flags };
         self.intern(VNode {
@@ -1070,13 +1008,6 @@ impl Vals {
             d: spine_len(&sl) + 1,
             ..BLANK
         })
-    }
-
-    pub(crate) fn snoc(&mut self, prev: S, elim: Elim) -> V {
-        match elim {
-            Elim::App(a) => self.app(prev, a),
-            Elim::Proj(ty_name, idx) => self.proj(prev, ty_name, idx),
-        }
     }
 
     pub(crate) fn mk_lam(&mut self, binder_type: ExprId, body: Closure) -> V {

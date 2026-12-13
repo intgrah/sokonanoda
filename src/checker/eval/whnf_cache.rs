@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::checker::tc::TypeChecker;
-use crate::checker::value::{EMPTY_ENV, KeyTag, RigidHead, V, Value, kmix};
+use crate::checker::value::{ConstKind, EMPTY_ENV, KeyTag, RigidHead, V, VT, Value, kmix};
 use crate::term::id::{LevelsId, NameId};
 
 const WHNF_ADMIT_THRESHOLD: u8 = 2;
@@ -51,10 +51,9 @@ impl TypeChecker<'_, '_> {
         let (h, spine) = match self.val(v) {
             Value::Unfold { head: u, spine, .. } => (head(KeyTag::Unfold, u.name, u.levels), spine),
             Value::Rigid {
-                head: h @ (RigidHead::Recursor(n, ls) | RigidHead::QuotConst(n, ls)),
+                head: RigidHead::Const(kind @ (ConstKind::Recursor | ConstKind::Quot), n, ls),
                 spine,
-                ..
-            } => (head(h.tag(), n, ls), spine),
+            } => (head(VT::Const(kind).tag(), n, ls), spine),
             _ => return None,
         };
         Some(kmix(h, u64::from(self.vals().spine_len(spine))))

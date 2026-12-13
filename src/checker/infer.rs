@@ -3,7 +3,9 @@
 
 use crate::checker::env::Declar;
 use crate::checker::tc::{InferFlag, TypeChecker};
-use crate::checker::value::{C, Closure, E, EMPTY_CTX, EMPTY_ENV, RigidHead, V, Vals, Value};
+use crate::checker::value::{
+    C, Closure, ConstKind, E, EMPTY_CTX, EMPTY_ENV, RigidHead, V, Vals, Value,
+};
 use crate::outcome::{ensure, reject};
 use crate::term::expr::{Expr, StoredExpr};
 use crate::term::id::{ExprId, LevelId, LevelsId, NameId};
@@ -63,7 +65,7 @@ impl TypeChecker<'_, '_> {
     fn lit_inductive_type(&mut self, n: Option<NameId>) -> V {
         let name = n.expect("infer: literal type name missing");
         let levels = self.ctx.alloc_levels(&[]);
-        self.mk_head_hc(RigidHead::Inductive(name, levels))
+        self.mk_head_hc(RigidHead::Const(ConstKind::Inductive, name, levels))
     }
 
     #[inline(always)]
@@ -302,7 +304,7 @@ impl TypeChecker<'_, '_> {
         let struct_ty_f = self.force_all(depth, struct_ty);
         let struct_ty_is_prop = self.is_prop_type(depth, struct_ty_f);
         let Value::Rigid {
-            head: RigidHead::Inductive(ind_name, ind_levels),
+            head: RigidHead::Const(ConstKind::Inductive, ind_name, ind_levels),
             spine,
             ..
         } = self.val(struct_ty_f)
@@ -338,40 +340,16 @@ impl TypeChecker<'_, '_> {
         );
 
         let struct_v = self.eval(depth, env, structure);
-        let mut cur = self.const_head_type(ctor_name, ind_levels);
-        for p in params.iter().take(num_params).copied() {
-            match self.force_all_val(depth, cur) {
-                Value::Pi { domain, body, .. } => {
-                    cur = self.apply_closure(depth, body, p, Some(domain));
-                }
-                _ => reject!("ran out of param telescope in projection"),
-            }
-        }
-        for i in 0..idx {
-            match self.force_all_val(depth, cur) {
-                Value::Pi { domain, body, .. } => {
-                    if self.ctx.has_loose_bvar(body.body, 0)
-                        && struct_ty_is_prop
-                        && !self.is_prop_type(depth, domain)
-                    {
-                        reject!("projection of a non-proof field from a Prop structure")
-                    }
-                    let prior = self.do_proj(depth, ind_name, i, struct_v);
-                    cur = self.apply_closure(depth, body, prior, Some(domain));
-                }
-                _ => reject!("ran out of constructor telescope in projection"),
-            }
-        }
-        match self.force_all_val(depth, cur) {
-            Value::Pi { domain, .. } => {
-                ensure!(
-                    !struct_ty_is_prop || self.is_prop_type(depth, domain),
-                    "projection of a non-proof field from a Prop structure"
-                );
-                domain
-            }
-            _ => reject!("ran out of constructor telescope getting projection field"),
-        }
+        let ty = self.const_head_type(ctor_name, ind_levels);
+        self.projection_type(
+            depth,
+            struct_v,
+            ind_name,
+            idx,
+            ty,
+            &params[..num_params],
+            struct_ty_is_prop,
+        )
     }
 
     fn check_uparams(&self, d: &Declar) {

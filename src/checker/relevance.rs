@@ -11,42 +11,29 @@ pub(crate) const MAX_TRACKED: u32 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Sig {
-    pub(crate) arity: u8,
-    pub(crate) prop_arg: u64,
-    pub(crate) arg_known: u64,
-    pub(crate) absent_arg: u64,
-    pub(crate) prop_result: u64,
-    pub(crate) result_known: u64,
+    ignorable: u64,
+    non_proof: u64,
 }
 
 impl Sig {
     pub(crate) const ALL_RELEVANT: Sig = Sig {
-        arity: 0,
-        prop_arg: 0,
-        arg_known: 0,
-        absent_arg: 0,
-        prop_result: 0,
-        result_known: 0,
+        ignorable: 0,
+        non_proof: 0,
     };
 
     #[inline]
-    fn ignorable(&self) -> u64 {
-        (self.prop_arg & self.arg_known) | self.absent_arg
-    }
-
-    #[inline]
     pub(crate) fn masks_any_arg(&self) -> bool {
-        self.ignorable() != 0
+        self.ignorable != 0
     }
 
     #[inline]
     pub(crate) fn arg_is_ignorable(&self, idx: u32) -> bool {
-        idx < MAX_TRACKED && (self.ignorable() >> idx) & 1 == 1
+        idx < MAX_TRACKED && (self.ignorable >> idx) & 1 == 1
     }
 
     #[inline]
     pub(crate) fn result_is_not_proof(&self, k: u32) -> bool {
-        k < MAX_TRACKED && (self.result_known >> k) & 1 == 1 && (self.prop_result >> k) & 1 == 0
+        k < MAX_TRACKED && (self.non_proof >> k) & 1 == 1
     }
 }
 
@@ -63,38 +50,58 @@ pub(crate) fn app_prefix_len(vals: &Vals, spine: S) -> u32 {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum ResultLevel {
+    Sort(LevelId),
+    Type(LevelId),
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct SigTemplate<'t> {
     uparams: LevelsId,
     dom: &'t [Option<LevelId>],
-    result: Option<LevelId>,
-    arg_known: u64,
+    result: Option<ResultLevel>,
     absent_arg: u64,
     result_span: u64,
 }
 
 impl SigTemplate<'_> {
+    pub(crate) fn sort_level(
+        &self,
+        ctx: &mut TcCtx<'_>,
+        levels: LevelsId,
+        arity: u32,
+    ) -> Option<LevelId> {
+        let ResultLevel::Sort(l) = self.result? else {
+            return None;
+        };
+        if self.dom.len() != arity as usize
+            || ctx.levels(self.uparams).len() != ctx.levels(levels).len()
+        {
+            return None;
+        }
+        let l = ctx.subst_level(l, self.uparams, levels);
+        Some(ctx.simplify(l))
+    }
+
     fn at(&self, ctx: &TcCtx<'_>, levels: LevelsId) -> Sig {
         let params = ctx.levels(self.uparams);
         let args = ctx.levels(levels);
-        let mut prop_arg = 0u64;
+        let mut ignorable = self.absent_arg;
         for (i, l) in self.dom.iter().enumerate() {
             if let Some(l) = *l
                 && ctx.is_zero_under(l, params, args)
             {
-                prop_arg |= 1u64 << i;
+                ignorable |= 1u64 << i;
             }
         }
-        let prop_result = match self.result {
-            Some(l) if ctx.is_zero_under(l, params, args) => self.result_span,
+        let non_proof = match self.result {
+            Some(ResultLevel::Sort(_)) => self.result_span,
+            Some(ResultLevel::Type(l)) if !ctx.is_zero_under(l, params, args) => self.result_span,
             _ => 0,
         };
         Sig {
-            arity: u8::try_from(self.dom.len()).expect("telescope arity exceeds the tracked bound"),
-            prop_arg,
-            arg_known: self.arg_known,
-            absent_arg: self.absent_arg,
-            prop_result,
-            result_known: self.result_span,
+            ignorable,
+            non_proof,
         }
     }
 }
@@ -107,16 +114,8 @@ impl<'t> TypeChecker<'_, 't> {
         if let Some(s) = self.ctx.sig_cache.get(&(name, levels)) {
             return s;
         }
-        let template = if let Some(t) = self.ctx.sig_templates.get(&name) {
-            t
-        } else {
-            if !self.ctx.sig_computing.insert(name) {
-                return Sig::ALL_RELEVANT;
-            }
-            let t = self.sig_template(name);
-            self.ctx.sig_computing.remove(&name);
-            self.ctx.sig_templates.insert(name, t);
-            t
+        let Some(template) = self.template(name) else {
+            return Sig::ALL_RELEVANT;
         };
         ensure!(
             self.ctx.levels(template.uparams).len() == self.ctx.levels(levels).len(),
@@ -126,6 +125,19 @@ impl<'t> TypeChecker<'_, 't> {
         let s = template.at(&self.ctx, levels);
         self.ctx.sig_cache.insert((name, levels), s);
         s
+    }
+
+    pub(crate) fn template(&mut self, name: NameId) -> Option<SigTemplate<'t>> {
+        if let Some(template) = self.ctx.sig_templates.get(&name) {
+            return Some(template);
+        }
+        if !self.ctx.sig_computing.insert(name) {
+            return None;
+        }
+        let template = self.sig_template(name);
+        self.ctx.sig_computing.remove(&name);
+        self.ctx.sig_templates.insert(name, template);
+        Some(template)
     }
 
     fn sig_template(&mut self, name: NameId) -> SigTemplate<'t> {
@@ -152,13 +164,10 @@ impl<'t> TypeChecker<'_, 't> {
         };
 
         let n = dom.len();
-        let arg_known = dom
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| l.is_some())
-            .fold(0u64, |m, (i, _)| m | (1u64 << i));
-
-        let result = terminal.and_then(|term| self.level_of_type(depth, term));
+        let result = terminal.and_then(|term| match self.val(term) {
+            Value::Sort { level } => Some(ResultLevel::Sort(level)),
+            _ => self.level_of_type(depth, term).map(ResultLevel::Type),
+        });
         let result_span = if result.is_some() {
             let known_from = dom.iter().rposition(Option::is_none).map_or(0, |k| k + 1);
             let below = u32::try_from(known_from)
@@ -175,7 +184,6 @@ impl<'t> TypeChecker<'_, 't> {
             uparams,
             dom: self.ctx.arena.alloc_slice_copy(&dom),
             result,
-            arg_known,
             absent_arg: self.absent_args(name),
             result_span,
         }

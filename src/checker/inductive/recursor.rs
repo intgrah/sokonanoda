@@ -67,8 +67,15 @@ impl TypeChecker<'_, '_> {
 
     fn recursor_name(&mut self, st: &InductiveCheckState, member: usize) -> NameId {
         let rec = self.ctx.alloc_string("rec");
-        self.ctx
-            .str(st.all_inductives_incl_specialized[member].name, rec)
+        let members = &st.all_inductives_incl_specialized;
+        let base = members.len() - st.specialized_types.len();
+        if member < base {
+            self.ctx.str(members[member].name, rec)
+        } else {
+            let main = self.ctx.str(members[0].name, rec);
+            self.ctx
+                .append_index_after(main, (member - base + 1) as u64)
+        }
     }
 
     fn recursor_at(&mut self, st: &InductiveCheckState, name: NameId, depth: u32) -> ExprId {

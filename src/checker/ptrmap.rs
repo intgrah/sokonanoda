@@ -273,10 +273,6 @@ impl<K: Key> PtrSet<K> {
     pub(crate) fn insert(&mut self, k: K) {
         self.0.insert(k, ());
     }
-
-    pub(crate) fn clear(&mut self) {
-        self.0.reset();
-    }
 }
 
 impl<K: Key> Reset for PtrSet<K> {

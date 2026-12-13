@@ -4,7 +4,7 @@
 use crate::checker::cache::memo;
 use crate::checker::tc::TypeChecker;
 use crate::checker::value::{
-    C, Closure, E, EMPTY_ENV, Elim, EnvView, FAR, LsubId, NEAR, RigidHead, S, V,
+    C, Closure, ConstKind, E, EMPTY_ENV, EnvView, FAR, LsubId, NEAR, RigidHead, V,
 };
 use crate::term::hash::GOLDEN;
 use crate::term::id::{BigId, ExprId, LevelId, LevelsId, NameId, StrId};
@@ -31,7 +31,7 @@ impl TypeChecker<'_, '_> {
 
     pub(crate) fn mk_head_hc(&mut self, head: RigidHead) -> V {
         let active = self.nat_extension
-            && matches!(head, RigidHead::Ctor(name, _) if Some(name) == self.ctx.export_file.name_cache.nat_succ);
+            && matches!(head, RigidHead::Const(ConstKind::Ctor, name, _) if Some(name) == self.ctx.export_file.name_cache.nat_succ);
         self.tc_cache.vals.mk_head(head, active)
     }
 
@@ -232,11 +232,6 @@ impl TypeChecker<'_, '_> {
     pub(crate) fn key_env(&mut self, env: E, e: ExprId) -> E {
         let mask = self.ctx.mask(e);
         self.prune_env(env, mask)
-    }
-
-    #[inline]
-    pub(super) fn spine_snoc_hc(&mut self, prev: S, elim: Elim) -> S {
-        self.tc_cache.vals.snoc(prev, elim)
     }
 
     #[inline]

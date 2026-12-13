@@ -47,10 +47,10 @@ impl ExportFile {
                 .name("inductives".into())
                 .stack_size(crate::STACK_SIZE)
                 .spawn_scoped(scope, || {
-                    let (blocks, local) = {
+                    let (blocks, terms) = {
                         let arena = Bump::new();
-                        let mut ctx = TcCtx::new(self, &arena);
-                        ctx.env_ext = Some(Arc::new(crate::term::hash::new_fx_index_map()));
+                        let terms = std::mem::take(&mut self.terms);
+                        let mut ctx = TcCtx::deriving(self, &arena, terms);
                         let mut blocks = Vec::new();
                         let mut next = 0;
                         while next < self.declars.len() {
@@ -83,10 +83,9 @@ impl ExportFile {
                             blocks.push((start, size, derived));
                             next = start + size;
                         }
-                        (blocks, ctx.local)
+                        (blocks, ctx.owned)
                     };
-                    let mut promoter =
-                        crate::checker::inductive::persist::Promoter::new(local, &mut self.terms);
+                    self.terms = terms;
                     let mut blocks = blocks.into_iter().peekable();
                     let mut declars = crate::term::hash::new_fx_index_map();
                     self.mutual_block_sizes.clear();
@@ -103,7 +102,6 @@ impl ExportFile {
                             let start = declars.len();
                             let size = block.len();
                             for declar in block {
-                                let declar = promoter.declar(declar);
                                 let name = declar.info().name;
                                 if matches!(declar, crate::checker::env::Declar::Inductive(_)) {
                                     self.mutual_block_sizes.insert(name, (start, size));
@@ -185,10 +183,10 @@ pub struct TcCtx<'t> {
     pub(crate) export_file: &'t ExportFile,
     pub(crate) arena: &'t Bump,
     global: &'t Terms,
-    global_exprs: &'t [StoredExpr],
     expr_bases: [*const StoredExpr; 2],
-    local: Terms,
-    pub(crate) env_ext: Option<Arc<DeclarMap>>,
+    owned: Terms,
+    local: bool,
+    env_ext: Option<Arc<DeclarMap>>,
     pub(crate) expr_cache: ExprCache,
     pub(crate) sig_cache: PtrMap<(NameId, LevelsId), Sig>,
     pub(crate) sig_templates: PtrMap<NameId, SigTemplate<'t>>,
@@ -223,9 +221,9 @@ impl<'t> TcCtx<'t> {
             export_file,
             arena,
             global: &export_file.terms,
-            global_exprs: &export_file.terms.exprs.items,
             expr_bases: [export_file.terms.exprs.items.as_ptr(), local_expr_base(&[])],
-            local: Terms::default(),
+            owned: Terms::default(),
+            local: true,
             env_ext: None,
             expr_cache: ExprCache::new(),
             sig_cache: Reset::with_cap(SESSION),
@@ -250,21 +248,27 @@ impl<'t> TcCtx<'t> {
         }
     }
 
+    fn deriving(export_file: &'t ExportFile, arena: &'t Bump, terms: Terms) -> Self {
+        let mut ctx = Self::new(export_file, arena);
+        ctx.expr_bases[0] = terms.exprs.items.as_ptr();
+        ctx.owned = terms;
+        ctx.local = false;
+        ctx.env_ext = Some(Arc::new(crate::term::hash::new_fx_index_map()));
+        ctx
+    }
+
     #[inline(always)]
     fn terms(&self, local: bool) -> &Terms {
-        if local { &self.local } else { self.global }
+        if local == self.local {
+            &self.owned
+        } else {
+            self.global
+        }
     }
 
     #[inline(always)]
     pub(crate) fn stored(&self, e: ExprId) -> &StoredExpr {
-        debug_assert!(
-            e.index()
-                < if e.is_local() {
-                    self.local.exprs.items.len()
-                } else {
-                    self.global_exprs.len()
-                }
-        );
+        debug_assert!(e.index() < self.terms(e.is_local()).exprs.items.len());
         let raw = e.raw();
         unsafe { &*self.expr_bases[(raw >> 31) as usize].wrapping_add(raw as usize) }
     }
@@ -388,27 +392,32 @@ impl<'t> TcCtx<'t> {
         if let Some(i) = self.global.names.find(&n) {
             return NameId::new(i, false);
         }
-        NameId::new(self.local.names.intern(n), true)
+        NameId::new(self.owned.names.intern(n), self.local)
     }
 
     pub fn alloc_level(&mut self, l: Level) -> LevelId {
         if let Some(i) = self.global.levels.find(&l) {
             return LevelId::new(i, false);
         }
-        LevelId::new(self.local.levels.intern(l), true)
+        LevelId::new(self.owned.levels.intern(l), self.local)
     }
 
     pub fn alloc_expr(&mut self, node: ExprNode) -> ExprId {
-        let i = self.local.intern_expr(node);
-        self.expr_bases[1] = local_expr_base(&self.local.exprs.items);
-        ExprId::new(i, true)
+        let i = self.owned.intern_expr(node);
+        let items = &self.owned.exprs.items;
+        if self.local {
+            self.expr_bases[1] = local_expr_base(items);
+        } else {
+            self.expr_bases[0] = items.as_ptr();
+        }
+        ExprId::new(i, self.local)
     }
 
     pub(crate) fn alloc_string(&mut self, s: &str) -> StrId {
         if let Some(i) = self.global.strings.find(s) {
             return StrId::new(i, false);
         }
-        StrId::new(self.local.strings.intern_ref(s), true)
+        StrId::new(self.owned.strings.intern_ref(s), self.local)
     }
 
     pub(crate) fn alloc_bignum(&mut self, n: BigUint) -> Option<BigId> {
@@ -418,14 +427,14 @@ impl<'t> TcCtx<'t> {
         if let Some(i) = self.global.bignums.find(&n) {
             return Some(BigId::new(i, false));
         }
-        Some(BigId::new(self.local.bignums.intern(n), true))
+        Some(BigId::new(self.owned.bignums.intern(n), self.local))
     }
 
     pub fn alloc_levels(&mut self, ls: &[LevelId]) -> LevelsId {
         if let Some(i) = self.global.lists.find(ls) {
             return LevelsId::new(i, false);
         }
-        LevelsId::new(self.local.lists.intern_ref(ls), true)
+        LevelsId::new(self.owned.lists.intern_ref(ls), self.local)
     }
 
     pub fn str(&mut self, pfx: NameId, sfx: StrId) -> NameId {

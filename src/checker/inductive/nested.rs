@@ -101,10 +101,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
 
         let applied = self.ctx.foldl_apps(head, params.iter().copied());
         let key = self.ctx.lower(applied, 0, offset);
-        let mut specialization = st
-            .nested_to_unspecialized_ty
-            .iter()
-            .find_map(|(&specialized, &original)| (original == key).then_some(specialized));
+        let mut specialization = st.specialized_types.get(&key).copied();
         if specialization.is_none() {
             for &member in container.all_ind_names.iter() {
                 let InductiveData {
@@ -118,15 +115,21 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
                 let member_head = self.ctx.mk_const(member, levels);
                 let applied = self.ctx.foldl_apps(member_head, params.iter().copied());
                 let original = self.ctx.lower(applied, 0, offset);
-                st.nested_to_unspecialized_ty.insert(specialized, original);
+                st.specialized_types.insert(original, specialized);
+                st.originals.insert(specialized, (member, original));
 
                 let ty =
                     self.specialize_header_type(*info, levels, params, offset, &st.local_params);
                 let mut ctors = Vec::with_capacity(all_ctor_names.len());
                 for &ctor_name in all_ctor_names.iter() {
                     let ctor = env.get_constructor(ctor_name)?;
+                    let name = self.ctx.replace_pfx(ctor_name, member, specialized);
+                    let head = self.ctx.mk_const(ctor_name, levels);
+                    let applied = self.ctx.foldl_apps(head, params.iter().copied());
+                    st.originals
+                        .insert(name, (ctor_name, self.ctx.lower(applied, 0, offset)));
                     ctors.push(CtorHeader {
-                        name: self.ctx.replace_pfx(ctor_name, member, specialized),
+                        name,
                         ty: self.specialize_header_type(
                             ctor.info,
                             levels,

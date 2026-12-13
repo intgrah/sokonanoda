@@ -519,14 +519,6 @@ impl TcCtx<'_> {
         }
     }
 
-    /// If this is an application of `Const(name, levels)`, return `(name, levels)`
-    pub fn try_const_info(&self, e: ExprId) -> Option<(NameId, LevelsId)> {
-        match self.ex(e) {
-            Const { name, levels } => Some((name, levels)),
-            _ => None,
-        }
-    }
-
     pub(crate) fn peel_apps(&self, mut e: ExprId) -> (ExprId, SpineArgs) {
         let stop_at_closed = self.mask(e) != 0;
         let mut args = SpineArgs::new();

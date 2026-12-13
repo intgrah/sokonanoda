@@ -57,11 +57,7 @@ impl TypeChecker<'_, '_> {
     fn quote_rigid_head(&mut self, depth: u32, head: RigidHead) -> ExprId {
         match head {
             RigidHead::BVar(lvl, _) => self.ctx.var_at(depth, lvl),
-            RigidHead::Axiom(n, ls)
-            | RigidHead::Ctor(n, ls)
-            | RigidHead::Recursor(n, ls)
-            | RigidHead::QuotConst(n, ls)
-            | RigidHead::Inductive(n, ls) => self.ctx.mk_const(n, ls),
+            RigidHead::Const(_, n, ls) => self.ctx.mk_const(n, ls),
         }
     }
 

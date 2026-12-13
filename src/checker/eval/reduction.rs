@@ -1,25 +1,33 @@
 // SPDX-FileCopyrightText: 2026 Jeremy Chen
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::checker::cache::memo;
-use crate::checker::env::{Declar, RecursorData};
+use crate::checker::cache::{Probe, memo};
+use crate::checker::env::RecursorData;
 use crate::checker::nat::{
     nat_div, nat_gcd, nat_land, nat_lor, nat_mod, nat_shl, nat_shr, nat_sub, nat_xor,
 };
 use crate::checker::tc::TypeChecker;
-use crate::checker::value::{EMPTY_ENV, Elim, RigidHead, Spine, V, VT, Value};
+use crate::checker::value::{
+    ConstKind, EMPTY_ENV, Elim, RigidHead, Spine, SpineArgs, V, VT, Value,
+};
 use crate::outcome::reject;
 use crate::term::id::{BigId, LevelsId, NameId, StrId};
 use num_bigint::BigUint;
 use num_traits::pow::Pow;
 
-enum ForceStep {
+#[derive(Clone, Copy)]
+enum Eliminator<'a> {
+    Rec(&'a RecursorData, LevelsId),
+    Quot(usize),
+}
+
+enum ForceStep<'a> {
     Reduced(V),
-    Descend(V),
+    Descend(V, Eliminator<'a>),
     Done,
 }
 
-impl TypeChecker<'_, '_> {
+impl<'x> TypeChecker<'x, '_> {
     pub(crate) fn ctor_shape(&mut self, name: NameId) -> Option<(u16, u16, NameId)> {
         self.env
             .get_constructor(name)
@@ -34,7 +42,7 @@ impl TypeChecker<'_, '_> {
         let v = self.whnf_head(depth, v);
         match self.val(v) {
             Value::Rigid {
-                head: RigidHead::Ctor(ctor_name, _),
+                head: RigidHead::Const(ConstKind::Ctor, ctor_name, _),
                 spine,
                 ..
             } => {
@@ -70,7 +78,7 @@ impl TypeChecker<'_, '_> {
     fn proj_extend_spine(&mut self, ty_name: NameId, idx: u16, v: V) -> V {
         match self.val(v) {
             Value::Rigid { spine, .. } | Value::Unfold { spine, .. } => {
-                self.spine_snoc_hc(spine, Elim::proj(ty_name, idx))
+                self.vals_mut().proj(spine, ty_name, idx)
             }
             _ => unreachable!(),
         }
@@ -85,60 +93,60 @@ impl TypeChecker<'_, '_> {
         idx: u16,
     ) -> Option<V> {
         let struct_ty = self.force_all(depth, struct_ty);
-        let (ind_name, ind_levels, args) = match self.val(struct_ty) {
-            Value::Rigid {
-                head: RigidHead::Inductive(n, ls),
-                spine,
-                ..
-            } => {
-                let aa = self.vals().spine_apps(spine)?;
-                (n, ls, aa)
-            }
-            _ => return None,
-        };
+        let (ind_name, levels, args) = self.vals().as_inductive_app(struct_ty)?;
         if ind_name != ty_name {
             return None;
         }
         let ind = self.env.get_structure(ind_name, true)?;
-        let ctor_name = ind.all_ctor_names[0];
-        let ctor_info = match self.env.get_declar(ctor_name)? {
-            Declar::Constructor(c) => c.info,
-            _ => return None,
-        };
-        let mut cur = self.eval_inst(ctor_info.ty, ctor_info.uparams, ind_levels);
-        let num_params = usize::from(ind.num_params);
-        for i in 0..num_params {
-            let cf = self.force_all(depth, cur);
-            match self.val(cf) {
-                Value::Pi { domain, body, .. } => {
-                    let arg = *args.get(i)?;
-                    cur = self.apply_closure(depth, body, arg, Some(domain));
-                }
-                _ => return None,
-            }
+        let params = args.get(..usize::from(ind.num_params))?;
+        let ctor = self.env.get_constructor(ind.all_ctor_names[0])?;
+        let ty = self.eval_inst(ctor.info.ty, ctor.info.uparams, levels);
+        Some(self.projection_type(depth, struct_value, ty_name, idx, ty, params, false))
+    }
+
+    pub(crate) fn projection_type(
+        &mut self,
+        depth: u32,
+        structure: V,
+        name: NameId,
+        idx: u16,
+        mut ty: V,
+        params: &[V],
+        check_prop: bool,
+    ) -> V {
+        for &arg in params {
+            let Value::Pi { domain, body } = self.force_all_val(depth, ty) else {
+                reject!("ran out of param telescope in projection")
+            };
+            ty = self.apply_closure(depth, body, arg, Some(domain));
         }
         for i in 0..idx {
-            let cf = self.force_all(depth, cur);
-            match self.val(cf) {
-                Value::Pi { domain, body, .. } => {
-                    let prior = self.do_proj(depth, ty_name, i, struct_value);
-                    cur = self.apply_closure(depth, body, prior, Some(domain));
-                }
-                _ => return None,
+            let Value::Pi { domain, body } = self.force_all_val(depth, ty) else {
+                reject!("ran out of constructor telescope in projection")
+            };
+            if check_prop
+                && self.ctx.has_loose_bvar(body.body, 0)
+                && !self.is_prop_type(depth, domain)
+            {
+                reject!("projection of a non-proof field from a Prop structure")
             }
+            let prior = self.do_proj(depth, name, i, structure);
+            ty = self.apply_closure(depth, body, prior, Some(domain));
         }
-        let cf = self.force_all(depth, cur);
-        match self.val(cf) {
-            Value::Pi { domain, .. } => Some(domain),
-            _ => None,
+        let Value::Pi { domain, .. } = self.force_all_val(depth, ty) else {
+            reject!("ran out of constructor telescope getting projection field")
+        };
+        if check_prop && !self.is_prop_type(depth, domain) {
+            reject!("projection of a non-proof field from a Prop structure")
         }
+        domain
     }
 
     #[inline(always)]
     pub(crate) fn force_all(&mut self, depth: u32, v: V) -> V {
         if !matches!(
             self.vals().kind(v),
-            VT::Unfold | VT::Recursor | VT::QuotConst
+            VT::Unfold | VT::Const(ConstKind::Recursor | ConstKind::Quot)
         ) {
             return v;
         }
@@ -163,7 +171,7 @@ impl TypeChecker<'_, '_> {
         }
         let mut cur = v;
         let mut steps = 0u32;
-        let mut waiting: Vec<V> = Vec::new();
+        let mut waiting = Vec::new();
         let result = 'done: loop {
             while let Value::Unfold { .. } = self.val(cur) {
                 let next = self.unfold_value(depth, cur);
@@ -173,21 +181,14 @@ impl TypeChecker<'_, '_> {
                 steps += 1;
                 cur = next;
             }
-            let step = match self.val(cur) {
-                Value::Rigid {
-                    head: RigidHead::Recursor(..) | RigidHead::QuotConst(..),
-                    ..
-                } => self.iota_step(depth, cur),
-                _ => ForceStep::Done,
-            };
-            match step {
+            match self.iota_step(depth, cur, true) {
                 ForceStep::Reduced(next) => {
                     steps += 1;
                     cur = next;
                     continue;
                 }
-                ForceStep::Descend(major) => {
-                    waiting.push(cur);
+                ForceStep::Descend(major, rule) => {
+                    waiting.push((cur, rule));
                     cur = major;
                     continue;
                 }
@@ -196,8 +197,12 @@ impl TypeChecker<'_, '_> {
             loop {
                 match waiting.pop() {
                     None => break 'done cur,
-                    Some(rec_val) => {
-                        if let Some(res) = self.fire_value(depth, rec_val, cur) {
+                    Some((rec_val, rule)) => {
+                        let args = self
+                            .vals()
+                            .spine_apps(rec_val)
+                            .expect("suspended eliminator has an application spine");
+                        if let Some(res) = self.fire(depth, rule, &args, cur) {
                             self.vals_mut().set_step(rec_val, res);
                             steps += 1;
                             cur = res;
@@ -213,78 +218,85 @@ impl TypeChecker<'_, '_> {
         result
     }
 
-    fn iota_step(&mut self, depth: u32, v: V) -> ForceStep {
-        let key = v;
-        match self.vals().step(key) {
-            Some(c) if c == key => return ForceStep::Done,
+    fn eliminator(&self, v: V) -> Option<Eliminator<'x>> {
+        let Value::Rigid {
+            head: RigidHead::Const(kind, name, levels),
+            ..
+        } = self.val(v)
+        else {
+            return None;
+        };
+        match kind {
+            ConstKind::Recursor => Some(Eliminator::Rec(self.env.get_recursor(name)?, levels)),
+            ConstKind::Quot => {
+                let cache = self.ctx.export_file.name_cache;
+                if Some(name) == cache.quot_lift {
+                    Some(Eliminator::Quot(5))
+                } else if Some(name) == cache.quot_ind {
+                    Some(Eliminator::Quot(4))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn fire(&mut self, depth: u32, rule: Eliminator<'x>, args: &[V], major: V) -> Option<V> {
+        match rule {
+            Eliminator::Rec(rec, levels) => self.fire_recursor(depth, rec, levels, args, major),
+            Eliminator::Quot(idx) => self.fire_quot(depth, idx, args, major),
+        }
+    }
+
+    fn iota_step(&mut self, depth: u32, v: V, suspend: bool) -> ForceStep<'x> {
+        if !matches!(
+            self.vals().kind(v),
+            VT::Const(ConstKind::Recursor | ConstKind::Quot)
+        ) {
+            return ForceStep::Done;
+        }
+        match self.vals().step(v) {
+            Some(c) if c == v => return ForceStep::Done,
             Some(c) => return ForceStep::Reduced(c),
             None => {}
         }
-        match self.val(v) {
-            Value::Rigid {
-                head: RigidHead::Recursor(name, levels),
-                spine,
-                ..
-            } => {
-                let env = self.env;
-                let Some(rec) = env.get_recursor(name) else {
-                    return ForceStep::Done;
-                };
-                let Some(args) = self.vals().spine_apps(spine) else {
-                    return ForceStep::Done;
-                };
-                if args.len() <= rec.major_idx() {
-                    return ForceStep::Done;
-                }
-                if let Some(r) = self.k_pre_reduce(depth, rec, levels, &args) {
-                    self.vals_mut().set_step(key, r);
-                    return ForceStep::Reduced(r);
-                }
-                let major_h = self.strip_head(depth, args[rec.major_idx()]);
-                if self.is_iota_reducible(major_h) {
-                    return ForceStep::Descend(major_h);
-                }
-                if let Some(res) = self.fire_recursor(depth, rec, levels, &args, major_h) {
-                    self.vals_mut().set_step(key, res);
-                    ForceStep::Reduced(res)
-                } else {
-                    self.vals_mut().set_step(key, key);
-                    ForceStep::Done
-                }
-            }
-            Value::Rigid {
-                head: RigidHead::QuotConst(name, _),
-                spine,
-                ..
-            } => {
-                let cache = self.ctx.export_file.name_cache;
-                let qmk_pos = if Some(name) == cache.quot_lift {
-                    5
-                } else if Some(name) == cache.quot_ind {
-                    4
-                } else {
-                    return ForceStep::Done;
-                };
-                let Some(args) = self.vals().spine_apps(spine) else {
-                    return ForceStep::Done;
-                };
-                let Some(&major) = args.get(qmk_pos) else {
-                    return ForceStep::Done;
-                };
-                let major_h = self.strip_head(depth, major);
-                if self.is_iota_reducible(major_h) {
-                    return ForceStep::Descend(major_h);
-                }
-                if let Some(res) = self.fire_quot(depth, name, &args, major_h) {
-                    self.vals_mut().set_step(key, res);
-                    ForceStep::Reduced(res)
-                } else {
-                    self.vals_mut().set_step(key, key);
-                    ForceStep::Done
-                }
-            }
-            _ => ForceStep::Done,
+        let Some(rule) = self.eliminator(v) else {
+            return ForceStep::Done;
+        };
+        let Some(args) = self.vals().spine_apps(v) else {
+            return ForceStep::Done;
+        };
+        let idx = match rule {
+            Eliminator::Rec(rec, _) => rec.major_idx(),
+            Eliminator::Quot(idx) => idx,
+        };
+        let Some(&raw) = args.get(idx) else {
+            return ForceStep::Done;
+        };
+        if let Eliminator::Rec(rec, levels) = rule
+            && rec.is_k
+            && let Some(ctor) = self.try_k_reduce(depth, raw, rec)
+            && let Some(r) = self.fire_recursor(depth, rec, levels, &args, ctor)
+        {
+            self.vals_mut().set_step(v, r);
+            return ForceStep::Reduced(r);
         }
+        let major = if suspend {
+            let major = self.strip_head(depth, raw);
+            if self.eliminator(major).is_some() {
+                return ForceStep::Descend(major, rule);
+            }
+            major
+        } else {
+            match rule {
+                Eliminator::Rec(..) => self.whnf_head(depth, raw),
+                Eliminator::Quot(_) => self.force_all(depth, raw),
+            }
+        };
+        let result = self.fire(depth, rule, &args, major);
+        self.vals_mut().set_step(v, result.unwrap_or(v));
+        result.map_or(ForceStep::Done, ForceStep::Reduced)
     }
 
     fn strip_head(&mut self, depth: u32, v: V) -> V {
@@ -303,56 +315,12 @@ impl TypeChecker<'_, '_> {
         }
     }
 
-    fn is_iota_reducible(&self, v: V) -> bool {
-        match self.val(v) {
-            Value::Rigid {
-                head: RigidHead::Recursor(..),
-                ..
-            } => true,
-            Value::Rigid {
-                head: RigidHead::QuotConst(name, _),
-                ..
-            } => {
-                let cache = self.ctx.export_file.name_cache;
-                Some(name) == cache.quot_lift || Some(name) == cache.quot_ind
-            }
-            _ => false,
-        }
-    }
-
-    fn fire_value(&mut self, depth: u32, rec_val: V, major: V) -> Option<V> {
-        match self.val(rec_val) {
-            Value::Rigid {
-                head: RigidHead::Recursor(name, levels),
-                spine,
-                ..
-            } => {
-                let env = self.env;
-                let rec = env.get_recursor(name)?;
-                let args = self.vals().spine_apps(spine)?;
-                if args.len() <= rec.major_idx() {
-                    return None;
-                }
-                self.fire_recursor(depth, rec, levels, &args, major)
-            }
-            Value::Rigid {
-                head: RigidHead::QuotConst(name, _),
-                spine,
-                ..
-            } => {
-                let args = self.vals().spine_apps(spine)?;
-                self.fire_quot(depth, name, &args, major)
-            }
-            _ => None,
-        }
-    }
-
     pub(crate) fn unfold_value(&mut self, depth: u32, v: V) -> V {
         self.unfold_value_go(depth, v, false, true)
     }
 
     pub(crate) fn unfold_value_demand(&mut self, depth: u32, v: V) -> V {
-        self.unfold_value_go(depth, v, self.tc_cache.probe_depth == 0, true)
+        self.unfold_value_go(depth, v, self.tc_cache.probe == Probe::Unlimited, true)
     }
 
     pub(crate) fn unfold_value_for_conv(&mut self, depth: u32, v: V, other: V, force: bool) -> V {
@@ -364,7 +332,12 @@ impl TypeChecker<'_, '_> {
                 self.unfold_value(depth, v)
             }
         } else {
-            self.unfold_value_go(depth, v, force && self.tc_cache.probe_depth == 0, false)
+            self.unfold_value_go(
+                depth,
+                v,
+                force && self.tc_cache.probe == Probe::Unlimited,
+                false,
+            )
         }
     }
 
@@ -415,19 +388,24 @@ impl TypeChecker<'_, '_> {
             if v == head_value_node {
                 return head_value;
             }
-            let (args, projs) = self.vals().spine_split(spine);
-            let mut cur = head_value;
-            let mut from = 0;
-            for (at, ty_name, idx) in projs {
-                if at > from {
-                    cur = self.apply_many(depth, cur, &args[from..at]);
-                    from = at;
+            let cur = if let Some(args) = self.vals().spine_apps(spine) {
+                self.apply_many(depth, head_value, &args)
+            } else {
+                let elims: smallvec::SmallVec<[Elim; 8]> = self.vals().elims_rev(spine).collect();
+                let mut cur = head_value;
+                let mut args = SpineArgs::new();
+                for elim in elims.into_iter().rev() {
+                    match elim {
+                        Elim::App(a) => args.push(a),
+                        Elim::Proj(name, idx) => {
+                            cur = self.apply_many(depth, cur, &args);
+                            args.clear();
+                            cur = self.do_proj(depth, name, idx, cur);
+                        }
+                    }
                 }
-                cur = self.do_proj(depth, ty_name, idx, cur);
-            }
-            if from < args.len() {
-                cur = self.apply_many(depth, cur, &args[from..]);
-            }
+                self.apply_many(depth, cur, &args)
+            };
             if symbolic {
                 self.tc_cache.arithmetic_delta_cache.insert(v, cur);
             } else {
@@ -439,33 +417,11 @@ impl TypeChecker<'_, '_> {
     }
 
     pub(crate) fn iota_value(&mut self, depth: u32, v: V) -> Option<V> {
-        let v_key = v;
-        match self.vals().step(v_key) {
-            Some(c) if c == v_key => return None,
-            Some(c) => return Some(c),
-            None => {}
+        match self.iota_step(depth, v, false) {
+            ForceStep::Reduced(r) => Some(r),
+            ForceStep::Done => None,
+            ForceStep::Descend(..) => unreachable!(),
         }
-        let result = match self.val(v) {
-            Value::Rigid {
-                head: RigidHead::Recursor(name, levels),
-                spine,
-                ..
-            } => {
-                let args = self.vals().spine_apps(spine)?;
-                self.do_recursor_iota(depth, name, levels, &args)
-            }
-            Value::Rigid {
-                head: RigidHead::QuotConst(name, _),
-                spine,
-                ..
-            } => {
-                let args = self.vals().spine_apps(spine)?;
-                self.do_quot_iota(depth, name, &args)
-            }
-            _ => None,
-        };
-        self.vals_mut().set_step(v_key, result.unwrap_or(v_key));
-        result
     }
 
     pub(crate) fn unfold_const(&mut self, name: NameId, levels: LevelsId) -> Option<V> {
@@ -479,40 +435,6 @@ impl TypeChecker<'_, '_> {
         let v = self.eval_inst(def_value, def_uparams, levels);
         self.tc_cache.unfold_const_cache.insert((name, levels), v);
         Some(v)
-    }
-
-    fn do_recursor_iota(
-        &mut self,
-        depth: u32,
-        name: NameId,
-        levels: LevelsId,
-        args: &[V],
-    ) -> Option<V> {
-        let env = self.env;
-        let rec = env.get_recursor(name)?;
-        if args.len() <= rec.major_idx() {
-            return None;
-        }
-        if let Some(r) = self.k_pre_reduce(depth, rec, levels, args) {
-            return Some(r);
-        }
-        let major = self.whnf_head(depth, args[rec.major_idx()]);
-        self.fire_recursor(depth, rec, levels, args, major)
-    }
-
-    fn k_pre_reduce(
-        &mut self,
-        depth: u32,
-        rec: &RecursorData,
-        levels: LevelsId,
-        args: &[V],
-    ) -> Option<V> {
-        if !rec.is_k {
-            return None;
-        }
-        let raw = args[rec.major_idx()];
-        let kctor = self.try_k_reduce(depth, raw, rec)?;
-        self.fire_recursor(depth, rec, levels, args, kctor)
     }
 
     pub(super) fn fire_recursor(
@@ -579,7 +501,8 @@ impl TypeChecker<'_, '_> {
                 .alloc_bignum(pred)
                 .expect("nat_rec_natlit: alloc pred");
             let pred_val = self.mk_natlit_hc(pred_ptr);
-            let mut ih = self.mk_head_hc(RigidHead::Recursor(rec.info.name, levels));
+            let mut ih =
+                self.mk_head_hc(RigidHead::Const(ConstKind::Recursor, rec.info.name, levels));
             for &a in &args[..major_idx] {
                 ih = self.apply(depth, ih, a);
             }
@@ -623,7 +546,7 @@ impl TypeChecker<'_, '_> {
         let ctor_data = self.env.get_constructor(ctor_name)?;
         let num_fields = ctor_data.num_fields;
         let np = usize::from(rec.num_params);
-        let mut new_ctor = self.mk_head_hc(RigidHead::Ctor(ctor_name, ty_levels));
+        let mut new_ctor = self.mk_head_hc(RigidHead::Const(ConstKind::Ctor, ctor_name, ty_levels));
         for a in ty_args.iter().take(np).copied() {
             new_ctor = self.apply(depth, new_ctor, a);
         }
@@ -657,7 +580,7 @@ impl TypeChecker<'_, '_> {
             .find(|r| r.ctor_name == ctor_name)
             .map_or(0, |r| usize::from(r.ctor_telescope_size_wo_params));
         let take = (np + ctor_self).min(ty_args.len());
-        let mut new_ctor = self.mk_head_hc(RigidHead::Ctor(ctor_name, ty_levels));
+        let mut new_ctor = self.mk_head_hc(RigidHead::Const(ConstKind::Ctor, ctor_name, ty_levels));
         for a in ty_args.iter().take(take).copied() {
             new_ctor = self.apply(depth, new_ctor, a);
         }
@@ -692,61 +615,41 @@ impl TypeChecker<'_, '_> {
         let levels = self.ctx.alloc_levels(&[]);
         if nv.is_zero() {
             let zero_name = self.ctx.export_file.name_cache.nat_zero?;
-            Some(self.mk_head_hc(RigidHead::Ctor(zero_name, levels)))
+            Some(self.mk_head_hc(RigidHead::Const(ConstKind::Ctor, zero_name, levels)))
         } else {
             let pred = self.ctx.alloc_bignum(core::ops::Sub::sub(nv, 1u8))?;
             let pred_v = self.mk_natlit_hc(pred);
             let succ_name = self.ctx.export_file.name_cache.nat_succ?;
-            let succ_v = self.mk_head_hc(RigidHead::Ctor(succ_name, levels));
+            let succ_v = self.mk_head_hc(RigidHead::Const(ConstKind::Ctor, succ_name, levels));
             Some(self.apply(depth, succ_v, pred_v))
         }
     }
 
-    fn do_quot_iota(&mut self, depth: u32, c_name: NameId, args: &[V]) -> Option<V> {
+    fn fire_quot(&mut self, depth: u32, idx: usize, args: &[V], qmk: V) -> Option<V> {
         let cache = self.ctx.export_file.name_cache;
-        let qmk_pos = if Some(c_name) == cache.quot_lift {
-            5usize
-        } else if Some(c_name) == cache.quot_ind {
-            4usize
-        } else {
-            return None;
-        };
-        let qmk = self.force_all(depth, *args.get(qmk_pos)?);
-        self.fire_quot(depth, c_name, args, qmk)
-    }
-
-    pub(super) fn fire_quot(
-        &mut self,
-        depth: u32,
-        c_name: NameId,
-        args: &[V],
-        qmk: V,
-    ) -> Option<V> {
-        let cache = self.ctx.export_file.name_cache;
-        let rest_idx = if Some(c_name) == cache.quot_lift {
-            6usize
-        } else if Some(c_name) == cache.quot_ind {
-            5usize
-        } else {
-            return None;
-        };
+        let rest_idx = idx + 1;
         let Value::Rigid {
-            head: RigidHead::QuotConst(qmk_head, _),
+            head: RigidHead::Const(ConstKind::Quot, qmk_head, _),
             spine: qmk_spine,
             ..
         } = self.val(qmk)
         else {
             return None;
         };
-        if Some(qmk_head) != cache.quot_mk {
+        if Some(qmk_head) != cache.quot_mk
+            || self.vals().spine_len(qmk_spine) != 3
+            || self.vals().has_proj(qmk_spine)
+        {
             return None;
         }
-        let qmk_args = self.vals().spine_apps(qmk_spine)?;
-        if qmk_args.len() != 3 {
+        let Spine::Snoc {
+            elim: Elim::App(last),
+            ..
+        } = self.vals().spine(qmk_spine)
+        else {
             return None;
-        }
+        };
         let f = *args.get(3)?;
-        let last = qmk_args[2];
         let result = self.apply(depth, f, last);
         Some(self.apply_many(depth, result, &args[rest_idx..]))
     }
@@ -812,7 +715,7 @@ impl TypeChecker<'_, '_> {
             cache.bool_false?
         };
         let levels = self.ctx.alloc_levels(&[]);
-        Some(self.mk_head_hc(RigidHead::Ctor(n, levels)))
+        Some(self.mk_head_hc(RigidHead::Const(ConstKind::Ctor, n, levels)))
     }
 
     pub(crate) fn value_has_free_bvar(&mut self, v: V) -> bool {
@@ -832,7 +735,7 @@ impl TypeChecker<'_, '_> {
                     return Some(self.ctx.bignum(lit).clone() + succs);
                 }
                 Value::Rigid {
-                    head: RigidHead::Ctor(name, _),
+                    head: RigidHead::Const(ConstKind::Ctor, name, _),
                     spine,
                     ..
                 } => {
@@ -867,7 +770,7 @@ impl TypeChecker<'_, '_> {
                     return self.bignum_via_force(depth, cur).map(|n| n + succs);
                 }
                 Value::Rigid {
-                    head: RigidHead::Recursor(..) | RigidHead::QuotConst(..),
+                    head: RigidHead::Const(ConstKind::Recursor | ConstKind::Quot, ..),
                     ..
                 } => {
                     if !deep {
@@ -888,7 +791,7 @@ impl TypeChecker<'_, '_> {
         match self.val(f) {
             Value::NatLit { lit, .. } => Some(self.ctx.bignum(lit).clone()),
             Value::Rigid {
-                head: RigidHead::Ctor(name, _),
+                head: RigidHead::Const(ConstKind::Ctor, name, _),
                 ..
             } if Some(name) == self.ctx.export_file.name_cache.nat_zero
                 || Some(name) == self.ctx.export_file.name_cache.nat_succ =>

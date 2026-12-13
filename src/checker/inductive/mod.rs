@@ -6,12 +6,11 @@ use crate::checker::env::{ConstructorData, Declar, DeclarInfo, DeclarMap, Induct
 use crate::checker::tc::TypeChecker;
 use crate::checker::value::{V, Value};
 use crate::outcome::ensure;
-use crate::term::hash::FxIndexMap;
+use crate::term::hash::FxHashMap;
 use crate::term::id::{ExprId, LevelId, LevelsId, NameId};
 use std::sync::Arc;
 
 mod nested;
-pub(crate) mod persist;
 mod positivity;
 mod recursor;
 mod restore;
@@ -150,7 +149,7 @@ impl ExportFile {
             let ctor_extension = st.ctors_env_ext(ctx, ind_ty_ext1);
 
             // The constructed recursors and rec rules
-            let recursors = ctx.with_tc_and_env_ext(&ctor_extension, env_limit, cache, |tc| {
+            let mut recursors = ctx.with_tc_and_env_ext(&ctor_extension, env_limit, cache, |tc| {
                 tc.mk_elim_level(&mut st);
                 st.init_k_target(&tc.ctx);
                 tc.mk_motives(&mut st);
@@ -181,14 +180,9 @@ impl ExportFile {
                 });
                 let mut derived = tc.mk_declars(&st, &unmodified_tys_ctors, is_recursive);
                 if st.is_nested() {
-                    derived.extend(tc.restore_recursors(
-                        &st,
-                        &unmodified_tys_ctors,
-                        &ind.all_ind_names,
-                    ));
-                } else {
-                    derived.extend(recursors);
+                    tc.restore_recursors(&st, &mut recursors, &ind.all_ind_names);
                 }
+                derived.extend(recursors);
                 derived
             })
         }
@@ -196,20 +190,8 @@ impl ExportFile {
 }
 
 pub(crate) struct InductiveCheckState {
-    /// Maps the specialized type's fresh name to its "actual"/unspecialized type,
-    /// where the type uses bound variables instead of free variables.
-    ///
-    /// Example contents for `Sexpr`:\
-    /// ```ignore
-    /// (_nested.List_1, (List.[u] (Sexpr.[u] $0)))
-    /// ```
-    ///
-    /// Example contents for `Lean.Syntax`:\
-    /// ```ignore
-    /// (_nested.Array_1, (Array.[0] Lean.Syntax.[]))
-    /// (_nested.List_2, (List.[0] Lean.Syntax.[]))
-    /// ```
-    nested_to_unspecialized_ty: FxIndexMap<NameId, ExprId>,
+    specialized_types: FxHashMap<ExprId, NameId>,
+    originals: FxHashMap<NameId, (NameId, ExprId)>,
     uparams: LevelsId,
     all_inductives_incl_specialized: Vec<IndTyHeader>,
     /// Used for generating fresh names when specializing nested inductives.
@@ -276,7 +258,7 @@ impl InductiveCheckState {
     /// that come from nested inductives.
     fn ind_tys_env_ext(&self) -> DeclarMap {
         // This will be different from the export file's list if this is a nested.
-        let is_nested = !self.nested_to_unspecialized_ty.is_empty();
+        let is_nested = self.is_nested();
         let all_ind_names: Arc<[NameId]> = self
             .all_inductives_incl_specialized
             .iter()
@@ -304,7 +286,8 @@ impl InductiveCheckState {
 
     fn new(info_uparams: LevelsId, new_tys: Vec<IndTyHeader>, local_params: Vec<ExprId>) -> Self {
         Self {
-            nested_to_unspecialized_ty: crate::term::hash::new_fx_index_map(),
+            specialized_types: FxHashMap::default(),
+            originals: FxHashMap::default(),
             uparams: info_uparams,
             all_inductives_incl_specialized: new_tys,
             next_ngen_idx: 1u64,
@@ -322,7 +305,7 @@ impl InductiveCheckState {
         }
     }
     fn is_nested(&self) -> bool {
-        !self.nested_to_unspecialized_ty.is_empty()
+        !self.specialized_types.is_empty()
     }
 
     fn num_params(&self) -> u16 {
@@ -498,7 +481,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
     fn mk_unique_name(&mut self, n: NameId, st: &mut InductiveCheckState) -> NameId {
         for idx in st.next_ngen_idx..u64::MAX {
             let tester = self.ctx.append_index_after(n, idx);
-            if tester.is_local() {
+            if tester.index() >= self.ctx.export_file.decl_of.len() {
                 st.next_ngen_idx = idx + 1;
                 return tester;
             }

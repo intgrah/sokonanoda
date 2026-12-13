@@ -4,24 +4,16 @@
 use crate::checker::cache::memo;
 use crate::checker::env::Declar;
 use crate::checker::tc::TypeChecker;
-use crate::checker::value::{AppEntry, Closure, E, EMPTY_ENV, Elim, RigidHead, S, Spine, V, Value};
+use crate::checker::value::{
+    AppEntry, Closure, ConstKind, E, EMPTY_ENV, Elim, RigidHead, S, Spine, V, Value,
+};
 use crate::outcome::{ensure, reject};
 use crate::term::expr::{Expr, SPINE, SpineArgs, StoredExpr};
-use crate::term::id::{ExprId, LevelId, LevelsId, NameId, ZERO};
+use crate::term::id::{ExprId, LevelsId, NameId, ZERO};
 
 mod environment;
 mod reduction;
 mod whnf_cache;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConstKind {
-    Unfoldable,
-    Ctor,
-    Recursor,
-    Quot,
-    Inductive,
-    Axiom,
-}
 
 impl TypeChecker<'_, '_> {
     #[inline(always)]
@@ -206,7 +198,7 @@ impl TypeChecker<'_, '_> {
     #[inline(always)]
     fn eval_spine(&mut self, depth: u32, env: E, mut f: V, rev_args: &[ExprId]) -> V {
         if let Value::Rigid {
-            head: RigidHead::Recursor(name, levels),
+            head: RigidHead::Const(ConstKind::Recursor, name, levels),
             spine,
         } = self.val(f)
             && self.vals().is_head(spine)
@@ -220,7 +212,7 @@ impl TypeChecker<'_, '_> {
                 && matches!(
                     self.val(major),
                     Value::Rigid {
-                        head: RigidHead::Ctor(..),
+                        head: RigidHead::Const(ConstKind::Ctor, ..),
                         ..
                     } | Value::NatLit { .. }
                         | Value::StrLit { .. }
@@ -261,61 +253,25 @@ impl TypeChecker<'_, '_> {
         f
     }
 
-    fn const_kind(&mut self, name: NameId) -> ConstKind {
-        match self.env.get_declar(name) {
-            Some(Declar::Definition { .. } | Declar::Theorem { .. }) => ConstKind::Unfoldable,
-            Some(Declar::Constructor(_)) => ConstKind::Ctor,
-            Some(Declar::Recursor(_)) => ConstKind::Recursor,
-            Some(Declar::Quot { .. }) => ConstKind::Quot,
-            Some(Declar::Inductive(_)) => ConstKind::Inductive,
-            Some(Declar::Axiom { .. } | Declar::Opaque { .. }) | None => ConstKind::Axiom,
-        }
-    }
-
     fn declar_val(&mut self, name: NameId) -> Option<(LevelsId, ExprId)> {
         self.env.get_declar_val(name)
     }
 
     pub(crate) fn eval_const(&mut self, name: NameId, levels: LevelsId) -> V {
-        memo!(
-            self.tc_cache.const_head_value_cache,
-            (name, levels),
-            match self.const_kind(name) {
-                ConstKind::Unfoldable => self.mk_unfold_head(name, levels),
-                ConstKind::Ctor => self.mk_head_hc(RigidHead::Ctor(name, levels)),
-                ConstKind::Recursor => self.mk_head_hc(RigidHead::Recursor(name, levels)),
-                ConstKind::Quot => self.mk_head_hc(RigidHead::QuotConst(name, levels)),
-                ConstKind::Inductive => self.mk_head_hc(RigidHead::Inductive(name, levels)),
-                ConstKind::Axiom => self.mk_head_hc(RigidHead::Axiom(name, levels)),
+        memo!(self.tc_cache.const_head_value_cache, (name, levels), {
+            let kind = match self.env.get_declar(name) {
+                Some(Declar::Definition { .. } | Declar::Theorem { .. }) => None,
+                Some(Declar::Constructor(_)) => Some(ConstKind::Ctor),
+                Some(Declar::Recursor(_)) => Some(ConstKind::Recursor),
+                Some(Declar::Quot { .. }) => Some(ConstKind::Quot),
+                Some(Declar::Inductive(_)) => Some(ConstKind::Inductive),
+                Some(Declar::Axiom { .. } | Declar::Opaque { .. }) | None => Some(ConstKind::Axiom),
+            };
+            match kind {
+                Some(k) => self.mk_head_hc(RigidHead::Const(k, name, levels)),
+                None => self.mk_unfold_head(name, levels),
             }
-        )
-    }
-
-    pub(crate) fn const_result_level(&mut self, name: NameId, levels: LevelsId) -> Option<LevelId> {
-        if let Some(cached) = self.tc_cache.const_result_level_cache.get(&(name, levels)) {
-            return Some(cached);
-        }
-        let head_ty = self.const_head_type(name, levels);
-        let mut cur = head_ty;
-        let mut binder_depth = 0u32;
-        loop {
-            let cur_f = self.force_all(binder_depth, cur);
-            match self.val(cur_f) {
-                Value::Pi { domain, body } => {
-                    let fresh = self.mk_bvar_hc(binder_depth, domain);
-                    cur = self.apply_closure(binder_depth + 1, body, fresh, Some(domain));
-                    binder_depth += 1;
-                }
-                Value::Sort { level } => {
-                    let l = self.ctx.simplify(level);
-                    self.tc_cache
-                        .const_result_level_cache
-                        .insert((name, levels), l);
-                    return Some(l);
-                }
-                _ => return None,
-            }
-        }
+        })
     }
 
     pub(crate) fn const_head_type(&mut self, name: NameId, levels: LevelsId) -> V {
@@ -372,7 +328,7 @@ impl TypeChecker<'_, '_> {
             Value::Rigid { head, .. } => {
                 let head_copy = head;
                 if self.nat_extension
-                    && let RigidHead::Ctor(name, _) = head_copy
+                    && let RigidHead::Const(ConstKind::Ctor, name, _) = head_copy
                     && Some(name) == self.ctx.export_file.name_cache.nat_succ
                 {
                     let new_spine = self.vals_mut().app_at(f, a, entry);
@@ -442,7 +398,7 @@ impl TypeChecker<'_, '_> {
 
     fn try_fire_rigid(&mut self, depth: u32, head: RigidHead, spine: S) -> V {
         if self.nat_extension
-            && let RigidHead::Ctor(name, _) = head
+            && let RigidHead::Const(ConstKind::Ctor, name, _) = head
             && Some(name) == self.ctx.export_file.name_cache.nat_succ
             && let Spine::Snoc { prev, elim, .. } = self.vals().spine(spine)
             && self.vals().is_head(prev)
@@ -497,7 +453,7 @@ impl TypeChecker<'_, '_> {
                     .nat
                     .expect("value_type: Nat name missing");
                 let levels = self.ctx.alloc_levels(&[]);
-                self.mk_head_hc(RigidHead::Inductive(n, levels))
+                self.mk_head_hc(RigidHead::Const(ConstKind::Inductive, n, levels))
             }
             Value::StrLit { .. } => {
                 let n = self
@@ -507,15 +463,11 @@ impl TypeChecker<'_, '_> {
                     .string
                     .expect("value_type: String name missing");
                 let levels = self.ctx.alloc_levels(&[]);
-                self.mk_head_hc(RigidHead::Inductive(n, levels))
+                self.mk_head_hc(RigidHead::Const(ConstKind::Inductive, n, levels))
             }
             Value::Rigid { head, .. } => match head {
                 RigidHead::BVar(_, ty) => ty,
-                RigidHead::Axiom(n, ls)
-                | RigidHead::Ctor(n, ls)
-                | RigidHead::Recursor(n, ls)
-                | RigidHead::QuotConst(n, ls)
-                | RigidHead::Inductive(n, ls) => self.const_head_type(n, ls),
+                RigidHead::Const(_, n, ls) => self.const_head_type(n, ls),
             },
             Value::Unfold { head, .. } => self.const_head_type(head.name, head.levels),
             Value::Pi { .. } | Value::Lam { .. } => panic!("value_type: Pi/Lam not supported"),
@@ -548,7 +500,7 @@ impl TypeChecker<'_, '_> {
                     cur = next;
                 }
                 Value::Rigid {
-                    head: RigidHead::Recursor(..) | RigidHead::QuotConst(..),
+                    head: RigidHead::Const(ConstKind::Recursor | ConstKind::Quot, ..),
                     ..
                 } => match self.iota_value(depth, cur) {
                     Some(next) => {

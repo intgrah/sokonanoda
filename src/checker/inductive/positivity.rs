@@ -5,7 +5,9 @@ use super::InductiveCheckState;
 use crate::checker::cache::memo;
 use crate::checker::context::TcCtx;
 use crate::checker::tc::TypeChecker;
-use crate::checker::value::{Closure, EMPTY_ENV, Elim, RigidHead, S, Spine, SpineArgs, V, Value};
+use crate::checker::value::{
+    Closure, ConstKind, EMPTY_ENV, Elim, RigidHead, S, Spine, SpineArgs, V, Value,
+};
 use crate::outcome::{ensure, reject};
 use crate::term::expr::Expr::{App, Const, Pi, Var};
 use crate::term::hash::FxHashSet;
@@ -64,11 +66,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
                 Value::Rigid { head, spine, .. } => {
                     let head_hit = match head {
                         RigidHead::BVar(_, ty) => self.value_has_ind_occ(depth, ty, haystack),
-                        RigidHead::Axiom(n, _)
-                        | RigidHead::Ctor(n, _)
-                        | RigidHead::Recursor(n, _)
-                        | RigidHead::QuotConst(n, _)
-                        | RigidHead::Inductive(n, _) => name_is_ind_occ(&self.ctx, n, haystack),
+                        RigidHead::Const(_, n, _) => name_is_ind_occ(&self.ctx, n, haystack),
                     };
                     head_hit || self.spine_has_ind_occ(depth, spine, haystack)
                 }
@@ -129,7 +127,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
     ) -> Option<(usize, SpineArgs)> {
         let f = self.force_all(depth, v);
         let Value::Rigid {
-            head: RigidHead::Inductive(name, levels),
+            head: RigidHead::Const(ConstKind::Inductive, name, levels),
             spine,
             ..
         } = self.val(f)

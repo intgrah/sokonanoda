@@ -7,6 +7,13 @@ use crate::checker::value::{E, LsubId, V, Vals};
 use crate::term::hash::GOLDEN;
 use crate::term::id::{ExprId, LevelId, LevelsId, NameId};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Probe {
+    Unlimited,
+    Remaining(u32),
+    Exhausted,
+}
+
 pub(crate) const PRUNE_DM_LEN: usize = 1 << 16;
 pub(crate) const PRUNE_DM_SHIFT: u32 = 64 - 16;
 
@@ -105,13 +112,9 @@ caches! {
         #[cap(SMALL)] rec_rule_cache: PtrMap<(ExprId, LevelsId), V>,
         #[cap(SESSION_SMALL)] const_head_type_cache: PtrMap<(NameId, LevelsId), V>,
         #[cap(SESSION_SMALL)] const_head_value_cache: PtrMap<(NameId, LevelsId), V>,
-        #[cap(SMALL)] const_result_level_cache: PtrMap<(NameId, LevelsId), LevelId>,
         #[cap(SESSION_SMALL)] conv_cache_pos: PtrSet<(V, V)>,
         #[cap(SESSION_SMALL)] conv_cache_neg: PtrSet<(V, V)>,
-        #[cap(SMALL)] conv_cache_neg_probe: PtrSet<(V, V)>,
-        #[session(0)] probe_depth: u32,
-        #[session(0)] probe_budget: u32,
-        #[session(false)] probe_exhausted: bool,
+        #[session(Probe::Unlimited)] probe: Probe,
         #[session(None)] placeholder: Option<V>,
         #[cap(SESSION_SMALL)] closed_eval_cache: PtrMap<ExprId, V>,
         #[cap(SESSION_SMALL)] closed_lsub_eval_cache: PtrMap<(ExprId, LsubId), V>,
