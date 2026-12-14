@@ -30,6 +30,9 @@ fn shift_amount(y: &BigUint) -> Option<u64> {
 }
 
 pub(crate) fn nat_shl(x: BigUint, y: &BigUint) -> BigUint {
+    if x.is_zero() {
+        return x;
+    }
     let sh = shift_amount(y).expect("Nat.shiftLeft: shift does not fit in a machine word");
     x << sh
 }
