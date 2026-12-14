@@ -51,24 +51,16 @@ pub struct TypeChecker<'x, 't> {
 impl ExportFile {
     fn check_declar_with<'t>(&'t self, ctx: &mut TcCtx<'t>, cache: &mut TcCache, d: &Declar) {
         use Declar::{Constructor, Inductive, Quot, Recursor};
-        match d {
-            Inductive(..) | Constructor(..) | Recursor(..) | Quot { .. } => {}
-            _ => self.check_simple_declar(ctx, cache, d),
+        if matches!(
+            d,
+            Inductive(..) | Constructor(..) | Recursor(..) | Quot { .. }
+        ) {
+            return;
         }
-    }
-
-    fn check_simple_declar<'t>(&'t self, ctx: &mut TcCtx<'t>, cache: &mut TcCache, d: &Declar) {
-        use Declar::{Axiom, Definition, Opaque, Theorem};
         let env = self.new_env(EnvLimit::ByName(d.info().name));
         let mut tc = TypeChecker::new(ctx, &env, Some(*d.info()), cache);
         tc.ordered_declaration = true;
-        match d {
-            Definition { val, .. } | Theorem { val, .. } | Opaque { val, .. } => {
-                tc.check_def_like_v(d, *val);
-            }
-            Axiom { .. } => tc.check_declar_info_v(d),
-            _ => unreachable!(),
-        }
+        tc.check_declar_info_v(d);
     }
 
     fn run_session<F>(&self, report: &Reporter, first: (usize, usize), mut next_chunk: F)

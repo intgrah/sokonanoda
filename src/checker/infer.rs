@@ -5,7 +5,7 @@ use crate::checker::env::Declar;
 use crate::checker::eval::Projection;
 use crate::checker::tc::{InferFlag, TypeChecker};
 use crate::checker::value::{
-    C, Closure, ConstKind, E, EMPTY_CTX, EMPTY_ENV, RigidHead, Type, V, Vals, Value,
+    C, Closure, ConstKind, E, EMPTY_CTX, EMPTY_ENV, RigidHead, Type, V, Value,
 };
 use crate::outcome::{ensure, reject};
 use crate::term::expr::{Expr, StoredExpr};
@@ -25,15 +25,6 @@ pub(crate) enum CheckScope {
 pub(crate) struct CachedType {
     pub(crate) result: V,
     pub(crate) checked_under: CheckScope,
-}
-
-fn atomic_closed_type(vals: &Vals, v: V) -> bool {
-    match vals.val(v) {
-        Value::Sort { .. } | Value::NatLit { .. } | Value::StrLit { .. } => true,
-        Value::Rigid { head, spine } => !matches!(head, RigidHead::BVar(..)) && vals.is_head(spine),
-        Value::Unfold { spine, .. } => vals.is_head(spine),
-        _ => false,
-    }
 }
 
 impl TypeChecker<'_, '_> {
@@ -85,11 +76,11 @@ impl TypeChecker<'_, '_> {
                 .ctx_lookup(ctx, dbj_idx)
                 .expect("loose bvar in infer");
         }
-        self.infer_nonvar(flag, depth, env, ctx, e, node)
+        self.infer_node(flag, depth, env, ctx, e, node)
     }
 
     #[inline(never)]
-    fn infer_nonvar(
+    fn infer_node(
         &mut self,
         flag: InferFlag,
         depth: u32,
@@ -166,22 +157,14 @@ impl TypeChecker<'_, '_> {
             App { .. } => self.infer_app_v(flag, depth, env, ctx, e),
             Lambda { binder_type, body } => {
                 let dom = self.eval(depth, env, binder_type);
-                let body_ty = if flag == Check {
+                if flag == Check {
                     self.infer_sort_of_v(flag, depth, env, ctx, binder_type);
                     let fresh = self.mk_bvar_hc(depth, dom);
                     let env2 = self.env_extend(env, fresh);
                     let ctx2 = self.ctx_extend(ctx, dom);
-                    Some(self.infer_value(flag, depth + 1, env2, ctx2, body))
-                } else {
-                    None
-                };
-                let clo = if let Some(ty) = body_ty.filter(|&t| atomic_closed_type(self.vals(), t))
-                {
-                    let codomain = self.quote(0, ty);
-                    Closure::mk_eval(EMPTY_ENV, codomain)
-                } else {
-                    Closure::mk_infer(self.key_env(env, e), ctx, body)
-                };
+                    self.infer_value(flag, depth + 1, env2, ctx2, body);
+                }
+                let clo = Closure::mk_infer(self.key_env(env, e), ctx, body);
                 self.mk_pi_hc(dom, clo)
             }
             Pi { binder_type, body } => {
@@ -204,9 +187,7 @@ impl TypeChecker<'_, '_> {
                 let dom = self.eval(depth, env, binder_type);
                 let val_ty = if flag == Check {
                     self.infer_sort_of_v(flag, depth, env, ctx, binder_type);
-                    let ty = self.infer_value(flag, depth, env, ctx, val);
-                    ensure!(self.conv_types_at(depth, dom, ty), "let def_eq failed");
-                    Some(ty)
+                    self.check_value(depth, env, ctx, val, Type::Known(dom))
                 } else {
                     None
                 };
@@ -251,13 +232,7 @@ impl TypeChecker<'_, '_> {
         for &arg in rev_args.iter().rev() {
             let (domain, body) = ty.binder(self, depth);
             let arg_ty = if flag == Check {
-                let actual = self.infer_value(flag, depth, env, ctx, arg);
-                let expected = domain.force(self, depth);
-                ensure!(
-                    self.conv_types_at(depth, expected, actual),
-                    "app arg def_eq failed"
-                );
-                Some(actual)
+                self.check_value(depth, env, ctx, arg, domain)
             } else {
                 None
             };
@@ -267,15 +242,87 @@ impl TypeChecker<'_, '_> {
         ty.force(self, depth)
     }
 
-    fn check_uparams(&self, d: &Declar) {
+    fn check_value(
+        &mut self,
+        mut depth: u32,
+        mut env: E,
+        mut ctx: C,
+        mut e: ExprId,
+        mut expected: Type,
+    ) -> Option<V> {
+        let outer = depth;
+        let mut node = *self.ctx.stored(e);
+        while let Lambda { binder_type, body } = node.expr {
+            let (domain, codomain) = expected.binder(self, depth);
+            let fresh;
+            (env, ctx, fresh) = self.check_binder(depth, env, ctx, binder_type, domain);
+            let cod_env = self.env_extend(codomain.env, fresh);
+            depth += 1;
+            expected = self.instantiate(depth, codomain, cod_env, Some(domain));
+            e = body;
+            node = *self.ctx.stored(e);
+        }
+        let actual = self.infer_node(Check, depth, env, ctx, e, node);
+        let want = expected.force(self, depth);
+        ensure!(self.conv_types_at(depth, want, actual), "type mismatch");
+        (depth == outer).then_some(actual)
+    }
+
+    fn check_binder(
+        &mut self,
+        depth: u32,
+        env: E,
+        ctx: C,
+        binder_type: ExprId,
+        domain: Type,
+    ) -> (E, C, V) {
+        self.infer_sort_of_v(Check, depth, env, ctx, binder_type);
+        let dom = self.eval(depth, env, binder_type);
+        if !matches!(domain, Type::Delayed(scope, ty) if scope == env && ty == binder_type) {
+            let want = domain.force(self, depth);
+            ensure!(
+                self.conv_types_at(depth, want, dom),
+                "lambda domain mismatch"
+            );
+        }
+        let fresh = self.mk_bvar_hc(depth, dom);
+        (
+            self.env_extend(env, fresh),
+            self.ctx_extend(ctx, dom),
+            fresh,
+        )
+    }
+
+    pub(crate) fn check_declar_info_v(&mut self, d: &Declar) {
         let info = d.info();
         ensure!(
             self.ctx.no_dupes_all_params(info.uparams),
             "duplicate universe parameters in declaration"
         );
-    }
-
-    fn check_declared_sort(&mut self, d: &Declar, depth: u32, env: E, ctx: C, ty: ExprId) {
+        let mut ty = info.ty;
+        let mut value = match d {
+            Declar::Definition { val, .. }
+            | Declar::Theorem { val, .. }
+            | Declar::Opaque { val, .. } => Some(*val),
+            _ => None,
+        };
+        let (mut depth, mut env, mut ctx) = (0, EMPTY_ENV, EMPTY_CTX);
+        while let Some(val) = value
+            && let Lambda { binder_type, body } = self.ctx.ex(val)
+            && let Pi {
+                binder_type: domain,
+                body: codomain,
+            } = self.ctx.ex(ty)
+        {
+            if binder_type != domain {
+                self.infer_sort_of_v(Check, depth, env, ctx, domain);
+            }
+            (env, ctx, _) =
+                self.check_binder(depth, env, ctx, binder_type, Type::Delayed(env, domain));
+            depth += 1;
+            value = Some(body);
+            ty = codomain;
+        }
         let sort = self.infer_sort_of_v(Check, depth, env, ctx, ty);
         if let Declar::Theorem { .. } = d {
             ensure!(
@@ -283,40 +330,8 @@ impl TypeChecker<'_, '_> {
                 "theorem type must be Prop (sort 0)"
             );
         }
-    }
-
-    pub(crate) fn check_declar_info_v(&mut self, d: &Declar) {
-        self.check_uparams(d);
-        self.check_declared_sort(d, 0, EMPTY_ENV, EMPTY_CTX, d.info().ty);
-    }
-
-    pub(crate) fn check_def_like_v(&mut self, d: &Declar, val: ExprId) {
-        self.check_uparams(d);
-        let (mut val, mut ty) = (val, d.info().ty);
-        let (mut depth, mut env, mut ctx) = (0, EMPTY_ENV, EMPTY_CTX);
-        while let (
-            Lambda { binder_type, body },
-            Pi {
-                binder_type: domain,
-                body: codomain,
-            },
-        ) = (self.ctx.ex(val), self.ctx.ex(ty))
-        {
-            if binder_type != domain {
-                break;
-            }
-            self.infer_sort_of_v(Check, depth, env, ctx, domain);
-            let dom = self.eval(depth, env, domain);
-            let fresh = self.mk_bvar_hc(depth, dom);
-            env = self.env_extend(env, fresh);
-            ctx = self.ctx_extend(ctx, dom);
-            depth += 1;
-            val = body;
-            ty = codomain;
+        if let Some(val) = value {
+            self.check_value(depth, env, ctx, val, Type::Delayed(env, ty));
         }
-        self.check_declared_sort(d, depth, env, ctx, ty);
-        let val_ty = self.infer_value(Check, depth, env, ctx, val);
-        let declared = self.eval(depth, env, ty);
-        ensure!(self.conv_types_at(depth, val_ty, declared), "def_eq failed");
     }
 }
