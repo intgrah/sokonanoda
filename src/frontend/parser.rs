@@ -1283,6 +1283,17 @@ impl Parser {
     }
 
     fn add_declar(&mut self, name: NameId, d: Declar) {
+        let closed = |e: ExprId| self.terms.exprs.items[e.index()].mask == 0;
+        ensure!(
+            closed(d.info().ty),
+            "loose bound variable in declaration type"
+        );
+        if let Declar::Definition { val, .. }
+        | Declar::Theorem { val, .. }
+        | Declar::Opaque { val, .. } = &d
+        {
+            ensure!(closed(*val), "loose bound variable in declaration value");
+        }
         let idx = u32::try_from(self.declars.len()).expect("declaration count exceeds u32");
         if idx == NO_DECL {
             unsupported!("declaration count exceeds u32");
