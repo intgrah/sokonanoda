@@ -38,10 +38,10 @@ pub(crate) fn nat_shl(x: BigUint, y: &BigUint) -> BigUint {
 }
 
 pub(crate) fn nat_shr(x: BigUint, y: &BigUint) -> BigUint {
-    match shift_amount(y) {
-        Some(sh) => x >> sh,
-        None => BigUint::zero(),
+    if y >= &BigUint::from(x.bits()) {
+        return BigUint::zero();
     }
+    x >> u64::try_from(y).unwrap()
 }
 
 pub(crate) fn nat_land(x: BigUint, y: BigUint) -> BigUint {
