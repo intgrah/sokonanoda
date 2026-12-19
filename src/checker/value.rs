@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::checker::cache::{Reset, SESSION, SMALL};
+use crate::checker::infer::CachedType;
 use crate::checker::ptrmap::PtrMap;
 use crate::term::expr::{FAR_VARS, NEAR_VARS};
 use crate::term::hash::GOLDEN;
-use crate::term::id::{BigId, ExprId, LevelId, LevelsId, NameId, StrId};
+use crate::term::id::{BigId, ByteArrayId, ExprId, LevelId, LevelsId, NameId, StrId};
 use hashbrown::{HashTable, hash_table::Entry};
 use std::ops::Range;
 
@@ -87,6 +88,8 @@ pub enum Codomain {
 
 #[derive(Debug, Clone, Copy)]
 pub enum RigidHead {
+    StrLit(StrId),
+    ByteArrayLit(ByteArrayId),
     BVar(u32, V),
     Const(ConstKind, NameId, LevelsId),
 }
@@ -107,6 +110,7 @@ pub(crate) enum KeyTag {
     Sort,
     NatLit,
     StrLit,
+    ByteArrayLit,
     BVar,
     Axiom,
     Ctor,
@@ -135,6 +139,7 @@ impl VT {
             VT::Sort => KeyTag::Sort,
             VT::NatLit => KeyTag::NatLit,
             VT::StrLit => KeyTag::StrLit,
+            VT::ByteArrayLit => KeyTag::ByteArrayLit,
             VT::BVar => KeyTag::BVar,
             VT::Const(ConstKind::Axiom) => KeyTag::Axiom,
             VT::Const(ConstKind::Ctor) => KeyTag::Ctor,
@@ -167,6 +172,12 @@ pub(crate) enum Type {
     Delayed(E, ExprId),
 }
 
+#[derive(Clone, Copy)]
+enum TypeMemo {
+    Conversion(Type),
+    Synthesized(CachedType),
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Value {
     Proof {
@@ -197,9 +208,6 @@ pub enum Value {
     NatLit {
         lit: BigId,
     },
-    StrLit {
-        lit: StrId,
-    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -208,6 +216,7 @@ pub(crate) enum VT {
     Sort,
     NatLit,
     StrLit,
+    ByteArrayLit,
     BVar,
     Const(ConstKind),
     Unfold,
@@ -367,7 +376,7 @@ pub(crate) struct Vals {
     apps: HashTable<(u64, V)>,
     args: Vec<V>,
     memoized: Vec<V>,
-    types: Vec<Type>,
+    types: Vec<TypeMemo>,
     envs: Vec<EnvNode>,
     env_slots: Vec<V>,
     env_table: PtrMap<(E, V), E>,
@@ -446,7 +455,7 @@ impl Vals {
     pub(crate) fn reset(&mut self, keep: usize) {
         let held = self.nodes.capacity() * size_of::<VNode>()
             + self.args.capacity() * size_of::<V>()
-            + self.types.capacity() * size_of::<Type>()
+            + self.types.capacity() * size_of::<TypeMemo>()
             + self.keys.capacity() * size_of::<u64>()
             + self.envs.capacity() * size_of::<EnvNode>()
             + self.env_slots.capacity() * size_of::<V>()
@@ -462,7 +471,7 @@ impl Vals {
     pub(crate) fn used_bytes(&self) -> usize {
         self.nodes.len() * size_of::<VNode>()
             + self.args.len() * size_of::<V>()
-            + self.types.len() * size_of::<Type>()
+            + self.types.len() * size_of::<TypeMemo>()
             + self.keys.len() * size_of::<u64>()
             + self.envs.len() * size_of::<EnvNode>()
             + self.env_slots.len() * size_of::<V>()
@@ -496,9 +505,8 @@ impl Vals {
             VT::NatLit => Value::NatLit {
                 lit: BigId::from_raw(n.a),
             },
-            VT::StrLit => Value::StrLit {
-                lit: StrId::from_raw(n.a),
-            },
+            VT::StrLit => rigid(RigidHead::StrLit(StrId::from_raw(head(self).1))),
+            VT::ByteArrayLit => rigid(RigidHead::ByteArrayLit(ByteArrayId::from_raw(head(self).1))),
             VT::Lam => Value::Lam {
                 binder_type: ExprId::from_raw(n.b),
                 body: Closure {
@@ -579,7 +587,10 @@ impl Vals {
 
     #[inline(always)]
     pub(crate) fn is_neutral(&self, v: V) -> bool {
-        matches!(self.node(v).kind, VT::BVar | VT::Const(_) | VT::Unfold)
+        matches!(
+            self.node(v).kind,
+            VT::BVar | VT::Const(_) | VT::Unfold | VT::StrLit | VT::ByteArrayLit
+        )
     }
 
     #[inline(always)]
@@ -632,11 +643,25 @@ impl Vals {
     }
 
     #[inline(always)]
-    pub(crate) fn ty(&self, v: V) -> Option<Type> {
+    fn type_memo(&self, v: V) -> Option<TypeMemo> {
         self.node(v)
             .ty
             .checked_sub(1)
             .map(|i| self.types[i as usize])
+    }
+
+    pub(crate) fn ty(&self, v: V) -> Option<Type> {
+        Some(match self.type_memo(v)? {
+            TypeMemo::Conversion(ty) => ty,
+            TypeMemo::Synthesized(cached) => Type::Known(cached.result),
+        })
+    }
+
+    pub(crate) fn synthesized_type(&self, v: V) -> Option<CachedType> {
+        match self.type_memo(v)? {
+            TypeMemo::Synthesized(cached) => Some(cached),
+            TypeMemo::Conversion(_) => None,
+        }
     }
 
     #[inline(always)]
@@ -656,6 +681,18 @@ impl Vals {
     }
 
     pub(crate) fn set_ty(&mut self, v: V, ty: Type) {
+        self.set_type_memo(v, TypeMemo::Conversion(ty));
+    }
+
+    pub(crate) fn set_synthesized_type(&mut self, v: V, cached: CachedType) {
+        self.set_type_memo(v, TypeMemo::Synthesized(cached));
+    }
+
+    fn set_type_memo(&mut self, v: V, ty: TypeMemo) {
+        if let Some(i) = self.node(v).ty.checked_sub(1) {
+            self.types[i as usize] = ty;
+            return;
+        }
         self.types.push(ty);
         self.memo_node(v).ty = next_id(self.types.len());
     }
@@ -748,7 +785,6 @@ impl Vals {
                 }
                 Value::Sort { level } => (kmix(KeyTag::Sort.u64(), u64::from(level.raw())), true),
                 Value::NatLit { lit } => (kmix(KeyTag::NatLit.u64(), u64::from(lit.raw())), true),
-                Value::StrLit { lit } => (kmix(KeyTag::StrLit.u64(), u64::from(lit.raw())), true),
                 Value::Unfold { .. } => unreachable!(),
             },
         }
@@ -756,6 +792,10 @@ impl Vals {
 
     fn head_key(&mut self, head: RigidHead) -> (u64, bool) {
         match head {
+            RigidHead::StrLit(lit) => (kmix(KeyTag::StrLit.u64(), u64::from(lit.raw())), true),
+            RigidHead::ByteArrayLit(lit) => {
+                (kmix(KeyTag::ByteArrayLit.u64(), u64::from(lit.raw())), true)
+            }
             RigidHead::BVar(lvl, ty) => (
                 kmix(kmix(KeyTag::BVar.u64(), u64::from(lvl)), self.digest(ty)),
                 false,
@@ -989,6 +1029,8 @@ impl Vals {
 
     pub(crate) fn mk_head(&mut self, head: RigidHead, active: bool) -> V {
         let (kind, a, b, flags) = match head {
+            RigidHead::StrLit(lit) => (VT::StrLit, lit.raw(), 0, 0),
+            RigidHead::ByteArrayLit(lit) => (VT::ByteArrayLit, lit.raw(), 0, 0),
             RigidHead::BVar(lvl, ty) => (VT::BVar, lvl, ty.0, HAS_BVAR),
             RigidHead::Const(kind, n, ls) => (VT::Const(kind), n.raw(), ls.raw(), 0),
         };
@@ -1138,14 +1180,6 @@ impl Vals {
     pub(crate) fn mk_natlit(&mut self, lit: BigId) -> V {
         self.intern(VNode {
             kind: VT::NatLit,
-            a: lit.raw(),
-            ..BLANK
-        })
-    }
-
-    pub(crate) fn mk_strlit(&mut self, lit: StrId) -> V {
-        self.intern(VNode {
-            kind: VT::StrLit,
             a: lit.raw(),
             ..BLANK
         })

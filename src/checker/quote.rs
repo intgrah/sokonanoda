@@ -34,10 +34,6 @@ impl TypeChecker<'_, '_> {
                         .ctx
                         .mk_nat_lit(lit)
                         .expect("quote: nat literal without extension"),
-                    Value::StrLit { lit, .. } => self
-                        .ctx
-                        .mk_string_lit(lit)
-                        .expect("quote: string literal without extension"),
                     Value::Rigid { head, .. } => self.quote_rigid_head(depth, head),
                     Value::Unfold { head, .. } => self.ctx.mk_const(head.name, head.levels),
                     Value::Lam { body, .. } => {
@@ -62,6 +58,13 @@ impl TypeChecker<'_, '_> {
 
     fn quote_rigid_head(&mut self, depth: u32, head: RigidHead) -> ExprId {
         match head {
+            RigidHead::StrLit(lit) => self
+                .ctx
+                .mk_string_lit(lit)
+                .expect("quote: string literal without extension"),
+            RigidHead::ByteArrayLit(lit) => self.ctx.alloc_expr(crate::term::expr::ExprNode::leaf(
+                crate::term::expr::Expr::ByteArrayLit { lit },
+            )),
             RigidHead::BVar(lvl, _) => self.ctx.var_at(depth, lvl),
             RigidHead::Const(_, n, ls) => self.ctx.mk_const(n, ls),
         }

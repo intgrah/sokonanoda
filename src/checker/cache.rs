@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Jeremy Chen
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::checker::eval::Evaluation;
 use crate::checker::infer::CachedType;
 use crate::checker::ptrmap::{PtrMap, PtrSet};
 use crate::checker::value::{E, Fibre, LsubId, V, Vals};
@@ -115,6 +116,7 @@ caches! {
         #[keep(Reset::with_cap(SMALL))] binder_fibre: PtrMap<(NameId, LevelsId, u32), Fibre>,
         #[cap(SESSION_SMALL)] conv_cache_pos: PtrSet<(V, V)>,
         #[cap(SESSION_SMALL)] conv_cache_neg: PtrSet<(V, V)>,
+        #[cap(SMALL)] unit_like: PtrMap<V, bool>,
         #[session(Probe::Unlimited)] probe: Probe,
         #[session(None)] placeholder: Option<V>,
         #[keep(Reset::with_cap(SMALL))] whnf_store: PtrMap<u64, (ExprId, ExprId)>,
@@ -122,7 +124,7 @@ caches! {
         #[keep(Box::new([0; 1024]))] whnf_head_filter: Box<[u64; 1024]>,
         #[keep(vec![0; WHNF_ADMIT_LEN].into_boxed_slice().try_into().expect("admit table size"))]
         whnf_admit: Box<[u8; WHNF_ADMIT_LEN]>,
-        #[cap(SESSION)] eval_cache: PtrMap<(u32, ExprId), V>,
+        #[cap(SESSION)] eval_cache: PtrMap<(u32, ExprId), Evaluation>,
         #[cap(SESSION)] type_cache: PtrMap<(E, ExprId), CachedType>,
         #[cap(SESSION)] quote_cache: PtrMap<(V, u32), ExprId>,
         #[session_cap(SMALL)] level_subs: PtrMap<(LevelsId, LevelsId), LsubId>,

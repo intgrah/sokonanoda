@@ -1,9 +1,13 @@
 use super::Parser;
-use crate::checker::env::{ConstructorData, Declar, DeclarInfo, InductiveData, ReducibilityHint};
+use crate::checker::context::ExportFormat;
+use crate::checker::env::{
+    ConstructorData, Declar, DeclarInfo, InductiveData, InductiveFlags, RecRule, RecursorData,
+    ReducibilityHint,
+};
 use crate::config::AxiomDecision;
-use crate::outcome::decline;
+use crate::outcome::{decline, ensure};
 use crate::term::expr::{Expr, ExprNode};
-use crate::term::id::{BigId, LevelsId};
+use crate::term::id::{BigId, ByteArrayId};
 use crate::term::level::Level;
 use crate::term::name::{Name, NameDisplay};
 use serde::Deserialize;
@@ -44,6 +48,7 @@ pub(super) enum Value<'a> {
     Param(u32),
     NatVal(String),
     StrVal(String),
+    ByteArrayVal(String),
     Mdata {
         #[serde(rename = "expr")]
         _expr: u32,
@@ -106,6 +111,8 @@ pub(super) enum Value<'a> {
     Inductive {
         types: Vec<IndInfo>,
         ctors: Vec<Constructor>,
+        #[serde(default)]
+        recs: Vec<Recursor>,
     },
 }
 
@@ -134,13 +141,45 @@ pub(super) struct IndInfo {
     ctors: Vec<u32>,
     num_params: u16,
     is_unsafe: bool,
+    all: Vec<u32>,
+    #[serde(flatten)]
+    flags: Option<InductiveFlags>,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Constructor {
     name: u32,
     #[serde(rename = "type")]
     ty: u32,
+    induct: u32,
+    cidx: u16,
+    num_params: u16,
+    level_params: Vec<u32>,
+    is_unsafe: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Recursor {
+    name: u32,
+    r#type: u32,
+    level_params: Vec<u32>,
+    all: Vec<u32>,
+    num_params: u16,
+    num_indices: u16,
+    num_motives: u16,
+    num_minors: u16,
+    k: bool,
+    is_unsafe: bool,
+    rules: Vec<Rule>,
+}
+
+#[derive(Deserialize)]
+struct Rule {
+    ctor: u32,
+    nfields: u16,
+    rhs: u32,
 }
 
 #[derive(Deserialize)]
@@ -173,9 +212,9 @@ struct FormatMeta {
     version: String,
 }
 
-fn check_semver(meta: &FileMeta) -> Result<(), Box<dyn Error>> {
+fn check_semver(meta: &FileMeta) -> Result<ExportFormat, Box<dyn Error>> {
     const MIN_SEMVER: semver::Version = semver::Version::new(3, 1, 0);
-    const MAX_SEMVER: semver::Version = semver::Version::new(3, 2, 0);
+    const MAX_SEMVER: semver::Version = semver::Version::new(3, 3, 0);
     let export_file_semver = semver::Version::parse(&meta.format.version)?;
     if export_file_semver < MIN_SEMVER {
         decline(format!(
@@ -185,8 +224,10 @@ fn check_semver(meta: &FileMeta) -> Result<(), Box<dyn Error>> {
         decline(format!(
             "export format version is greater than the maximum supported version. Found {export_file_semver}, but max (exclusive) supported is {MAX_SEMVER}"
         ))
+    } else if export_file_semver.minor == 2 {
+        Ok(ExportFormat::V32)
     } else {
-        Ok(())
+        Ok(ExportFormat::V31)
     }
 }
 
@@ -209,7 +250,13 @@ impl Parser {
         };
         let idx = || index.ok_or("missing export index");
         match value {
-            Meta(meta) => check_semver(&meta)?,
+            Meta(meta) => {
+                ensure!(
+                    self.format.is_none() && self.declars.is_empty(),
+                    "misplaced export header"
+                );
+                self.format = Some(check_semver(&meta)?);
+            }
             Str { pre, str } => {
                 let name = Name::Str(self.get_name(pre), self.intern_str(&str));
                 self.push_name(idx()?, name);
@@ -240,6 +287,26 @@ impl Parser {
                 }
                 let lit = BigId::new(self.terms.bignums.intern(big_uint), false);
                 self.push_expr(idx()?, ExprNode::leaf(Expr::NatLit { lit }));
+            }
+            Value::ByteArrayVal(hex) => {
+                ensure!(
+                    self.format == Some(ExportFormat::V32),
+                    "byte array requires format 3.2"
+                );
+                ensure!(
+                    hex.len().is_multiple_of(2)
+                        && hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')),
+                    "invalid byte array literal"
+                );
+                if !self.config.nat_extension {
+                    return decline("byte array literals require the Nat extension");
+                }
+                let bytes = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+                    .collect::<Result<Box<[_]>, _>>()?;
+                let lit = ByteArrayId::new(self.terms.byte_arrays.intern(bytes), false);
+                self.push_expr(idx()?, ExprNode::leaf(Expr::ByteArrayLit { lit }));
             }
             StrVal(s) => {
                 if !self.config.string_extension {
@@ -375,7 +442,7 @@ impl Parser {
                 };
                 self.add_declar(name, Declar::Quot { info });
             }
-            Inductive { types, ctors } => self.inductive(types, &ctors)?,
+            Inductive { types, ctors, recs } => self.inductive(types, &ctors, recs)?,
         }
         Ok(())
     }
@@ -384,14 +451,15 @@ impl Parser {
         &mut self,
         ind_vals: Vec<IndInfo>,
         ctor_vals: &[Constructor],
+        recs: Vec<Recursor>,
     ) -> Result<(), Box<dyn Error>> {
+        let explicit = self.format == Some(ExportFormat::V32);
         let block_start = self.declars.len();
-        let block_size = ind_vals.len() + ind_vals.iter().map(|ind| ind.ctors.len()).sum::<usize>();
-        let num_params = ind_vals.first().map_or(0, |ind| ind.num_params);
-        let uparams = match ind_vals.first() {
-            Some(ind) => self.get_uparams(&ind.uparams),
-            None => LevelsId::new(self.terms.lists.intern_ref(&[][..]), false),
-        };
+        let first = ind_vals.first().ok_or("empty inductive block")?;
+        let num_params = first.num_params;
+        let uparams = self.get_uparams(&first.uparams);
+        let large_elim = first.flags.is_some_and(|f| f.has_large_elim);
+        let block_size = ind_vals.len() + ctor_vals.len() + if explicit { recs.len() } else { 0 };
         let all_ind_names: Arc<[_]> = Arc::from(
             ind_vals
                 .iter()
@@ -404,6 +472,11 @@ impl Parser {
                 return decline("unsafe declarations are not supported");
             }
             let name = self.get_name(ind.name);
+            if explicit {
+                ensure!(ind.flags.is_some(), "missing or invalid inductive flags");
+                ensure!(ind.num_params == num_params && self.get_uparams(&ind.uparams) == uparams);
+                ensure!(self.get_names(&ind.all) == *all_ind_names);
+            }
             let ty = self.get_expr(ind.ty);
             let all_ctor_names: Arc<[_]> = Arc::from(self.get_names(&ind.ctors));
             self.mutual_block_sizes
@@ -411,6 +484,7 @@ impl Parser {
             self.add_declar(
                 name,
                 Declar::Inductive(InductiveData {
+                    flags: if explicit { ind.flags } else { None },
                     sort: None,
                     is_data: false,
                     info: DeclarInfo { name, uparams, ty },
@@ -427,6 +501,12 @@ impl Parser {
                     .iter()
                     .find(|ctor| ctor.name == ctor_name)
                     .ok_or("missing constructor specification")?;
+                if explicit {
+                    ensure!(
+                        !ctor.is_unsafe && ctor.induct == ind.name && usize::from(ctor.cidx) == idx
+                    );
+                    ensure!(ctor.num_params == num_params && ctor.level_params == ind.uparams);
+                }
                 let ctor_name = self.get_name(ctor_name);
                 let ty = self.get_expr(ctor.ty);
                 constructors.push(ConstructorData {
@@ -442,8 +522,41 @@ impl Parser {
                 });
             }
         }
+        ensure!(
+            constructors.len() == ctor_vals.len(),
+            "unexpected constructor"
+        );
         for ctor in constructors {
             self.add_declar(ctor.info.name, Declar::Constructor(ctor));
+        }
+        if explicit {
+            for rec in recs {
+                ensure!(!rec.is_unsafe && self.get_names(&rec.all) == *all_ind_names);
+                let info = self.info(rec.name, rec.r#type, &rec.level_params);
+                let rec_rules = rec
+                    .rules
+                    .into_iter()
+                    .map(|rule| RecRule {
+                        ctor_name: self.get_name(rule.ctor),
+                        ctor_telescope_size_wo_params: rule.nfields,
+                        val: self.get_expr(rule.rhs),
+                    })
+                    .collect();
+                self.add_declar(
+                    info.name,
+                    Declar::Recursor(RecursorData {
+                        info,
+                        all_inductives: all_ind_names.clone(),
+                        num_params: rec.num_params,
+                        num_indices: rec.num_indices,
+                        num_motives: rec.num_motives,
+                        num_minors: rec.num_minors,
+                        rec_rules,
+                        large_elim,
+                        is_k: rec.k,
+                    }),
+                );
+            }
         }
         Ok(())
     }

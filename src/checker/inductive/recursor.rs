@@ -5,7 +5,7 @@ use super::{CtorHeader, InductiveCheckState, OpenTelescope};
 use crate::checker::env::{Declar, DeclarInfo, RecRule, RecursorData};
 use crate::checker::tc::TypeChecker;
 use crate::checker::value::{EMPTY_CTX, EMPTY_ENV};
-use crate::outcome::{ensure, ensure_eq};
+use crate::outcome::{ensure, ensure_eq, reject};
 use crate::term::id::{ExprId, NameId};
 use std::sync::Arc;
 
@@ -16,6 +16,46 @@ enum RecursiveArgument {
 }
 
 impl TypeChecker<'_, '_> {
+    pub(super) fn check_exported_recursor(&mut self, generated: &Declar, exported: &Declar) {
+        let (Declar::Recursor(rec), Declar::Recursor(file)) = (generated, exported) else {
+            reject!("expected recursor")
+        };
+        ensure_eq!(rec.is_k, file.is_k);
+        ensure_eq!(rec.info.uparams, file.info.uparams);
+        ensure_eq!(rec.num_params, file.num_params);
+        ensure_eq!(rec.num_indices, file.num_indices);
+        ensure_eq!(rec.num_motives, file.num_motives);
+        ensure_eq!(rec.num_minors, file.num_minors);
+        ensure_eq!(rec.rec_rules.len(), file.rec_rules.len());
+        self.ctx.next_declaration();
+        self.declar_info = Some(file.info);
+        self.check_declar_info_v(exported);
+        self.assert_def_eq(rec.info.ty, file.info.ty);
+        for (rule, claimed) in rec.rec_rules.iter().zip(file.rec_rules.iter()) {
+            ensure_eq!(rule.ctor_name, claimed.ctor_name);
+            ensure_eq!(
+                rule.ctor_telescope_size_wo_params,
+                claimed.ctor_telescope_size_wo_params
+            );
+            let infer = |tc: &mut Self, e| {
+                tc.infer_value(
+                    crate::checker::tc::InferFlag::Check,
+                    0,
+                    EMPTY_ENV,
+                    EMPTY_CTX,
+                    e,
+                )
+            };
+            let expected = infer(self, rule.val);
+            let actual = infer(self, claimed.val);
+            ensure!(
+                self.conv_types_at(0, expected, actual),
+                "recursor rule type mismatch"
+            );
+            self.assert_def_eq(rule.val, claimed.val);
+        }
+    }
+
     fn major_type(&mut self, st: &InductiveCheckState, member: usize, first_index: u32) -> ExprId {
         let depth =
             first_index + u32::try_from(st.local_indices[member].len()).expect("too many indices");
@@ -218,6 +258,10 @@ impl TypeChecker<'_, '_> {
             let Declar::Recursor(recursor) = recursor else {
                 panic!("expected generated recursor")
             };
+            if ind.flags.is_some_and(|f| !f.has_large_elim) {
+                assert!(recursor.rec_rules.is_empty());
+                continue;
+            }
             assert_eq!(recursor.rec_rules.len(), ind.ctors.len());
             for (rule, ctor) in recursor.rec_rules.iter().zip(ind.ctors.iter().copied()) {
                 assert_eq!(rule.ctor_name, ctor.name);
@@ -269,12 +313,14 @@ impl TypeChecker<'_, '_> {
     pub(crate) fn mk_recursors(&mut self, st: &InductiveCheckState) -> Vec<Declar> {
         let members = &st.all_inductives_incl_specialized;
         let all_inductives: Arc<[NameId]> = members.iter().map(|ind| ind.name).collect();
+        let has_rules = st.flags().is_none_or(|f| f.has_large_elim);
         let mut minor_levels = st.minor_base()..st.recursor_prefix_len();
         let mut recursors = Vec::with_capacity(members.len());
         for (member, ind) in members.iter().enumerate() {
             let rules = ind
                 .ctors
                 .iter()
+                .filter(|_| has_rules)
                 .map(|&ctor| {
                     let level = minor_levels
                         .next()
@@ -299,7 +345,7 @@ impl TypeChecker<'_, '_> {
                 is_k: st.k_target.unwrap(),
             }));
         }
-        assert!(minor_levels.is_empty());
+        assert!(!has_rules || minor_levels.is_empty());
         recursors
     }
 }

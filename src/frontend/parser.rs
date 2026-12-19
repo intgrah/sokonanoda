@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Jeremy Chen
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::checker::context::ExportFile;
+use crate::checker::context::{ExportFile, ExportFormat};
 use crate::checker::env::Declar;
 use crate::config::Config;
 use crate::outcome::{ensure, reject, unsupported};
@@ -20,6 +20,7 @@ mod compact;
 mod general;
 
 struct Parser {
+    format: Option<ExportFormat>,
     terms: Terms,
     names_by_idx: Vec<Option<NameId>>,
     levels_by_idx: Vec<Option<LevelId>>,
@@ -105,6 +106,7 @@ impl Parser {
             false,
         );
         Self {
+            format: None,
             terms,
             names_by_idx,
             levels_by_idx,
@@ -207,6 +209,7 @@ impl Parser {
         let mut decl_of = self.decl_of;
         decl_of.resize(num_names, NO_DECL);
         let mut export = ExportFile {
+            format: self.format.unwrap_or_default(),
             terms: self.terms,
             declars: self.declars,
             decl_of,

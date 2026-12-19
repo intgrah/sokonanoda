@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::checker::env::Declar;
-use crate::checker::eval::{Projection, Substitution};
+use crate::checker::eval::{Evaluation, Projection, Substitution};
 use crate::checker::tc::{InferFlag, TypeChecker};
 use crate::checker::value::{
-    C, Codomain, ConstKind, E, EMPTY_CTX, EMPTY_ENV, RigidHead, Type, V, Value,
+    C, Codomain, ConstKind, E, EMPTY_CTX, EMPTY_ENV, RigidHead, Spine, SpineArgs, Type, V, VT,
+    Value,
 };
 use crate::outcome::{ensure, reject};
 use crate::term::expr::{Expr, StoredExpr};
@@ -25,6 +26,23 @@ pub(crate) enum CheckScope {
 pub(crate) struct CachedType {
     pub(crate) result: V,
     pub(crate) checked_under: CheckScope,
+}
+
+impl CachedType {
+    fn new(flag: InferFlag, scope: CheckScope, result: V) -> Self {
+        Self {
+            result,
+            checked_under: if flag == Check {
+                scope
+            } else {
+                CheckScope::Unchecked
+            },
+        }
+    }
+
+    fn usable(self, flag: InferFlag, scope: CheckScope) -> bool {
+        flag == InferOnly || self.checked_under == scope
+    }
 }
 
 impl TypeChecker<'_, '_> {
@@ -55,7 +73,11 @@ impl TypeChecker<'_, '_> {
     }
 
     pub(super) fn lit_inductive_type(&mut self, n: Option<NameId>) -> V {
-        let name = n.expect("infer: literal type name missing");
+        let name = n.unwrap_or_else(|| reject!("literal type name missing"));
+        ensure!(
+            self.env.get_inductive(name).is_some(),
+            "literal type not declared"
+        );
         let levels = self.ctx.alloc_levels(&[]);
         self.mk_head_hc(RigidHead::Const(ConstKind::Inductive, name, levels))
     }
@@ -129,6 +151,17 @@ impl TypeChecker<'_, '_> {
                 assert!(self.ctx.export_file.config.string_extension);
                 return self.lit_inductive_type(self.ctx.export_file.name_cache.string);
             }
+            Expr::ByteArrayLit { .. } => {
+                return self.lit_inductive_type(self.ctx.export_file.name_cache.byte_array);
+            }
+            App {
+                applicative: true, ..
+            } if node.mask != 0
+                && self.vals().env_lsub(env).is_none()
+                && let Some(v) = self.semantic_app(env, ctx, e, node.mask) =>
+            {
+                return self.infer_term(flag, depth, v);
+            }
             App { .. } | Lambda { .. } | Pi { .. } | Let { .. } | Proj { .. } => {}
         }
 
@@ -136,7 +169,7 @@ impl TypeChecker<'_, '_> {
         let key = (env, e);
         let scope = self.uparam_scope();
         if let Some(cached) = self.tc_cache.type_cache.get(&key)
-            && (flag == InferOnly || cached.checked_under == scope)
+            && cached.usable(flag, scope)
         {
             return cached.result;
         }
@@ -153,7 +186,27 @@ impl TypeChecker<'_, '_> {
         let requested = flag;
         let flag = if known { InferOnly } else { flag };
 
-        let r = match node.expr {
+        let r = self.infer_uncached(flag, depth, env, ctx, e, node.expr);
+
+        if let (Some(u), false) = (reusable, known) {
+            *self.ctx.checked_closed_slot(e) = (e, u);
+        }
+        self.tc_cache
+            .type_cache
+            .insert(key, CachedType::new(requested, scope, r));
+        r
+    }
+
+    fn infer_uncached(
+        &mut self,
+        flag: InferFlag,
+        depth: u32,
+        env: E,
+        ctx: C,
+        e: ExprId,
+        expr: Expr,
+    ) -> V {
+        match expr {
             App { .. } => self.infer_app_v(flag, depth, env, ctx, e),
             Lambda { binder_type, body } => {
                 let dom = self.eval(depth, env, binder_type);
@@ -204,24 +257,123 @@ impl TypeChecker<'_, '_> {
                     .force(self, depth)
             }
             _ => unreachable!(),
-        };
-
-        if let (Some(u), false) = (reusable, known) {
-            *self.ctx.checked_closed_slot(e) = (e, u);
         }
-        let checked_under = if requested == Check {
-            scope
+    }
+
+    fn semantic_atom(&mut self, env: E, ctx: C, e: ExprId) -> Option<V> {
+        match self.ctx.ex(e) {
+            Var { dbj_idx } => {
+                let v = self.vals().env_lookup(env, dbj_idx)?;
+                let Value::Rigid {
+                    head: RigidHead::BVar(_, ty),
+                    ..
+                } = self.val(v)
+                else {
+                    return None;
+                };
+                (self.vals().is_head(v) && self.vals().ctx_lookup(ctx, dbj_idx) == Some(ty))
+                    .then_some(v)
+            }
+            Const { name, levels } => Some(self.eval_const(EMPTY_ENV, e, name, levels)),
+            NatLit { lit } => Some(self.mk_natlit_hc(lit)),
+            StringLit { lit } => Some(self.mk_head_hc(RigidHead::StrLit(lit))),
+            Expr::ByteArrayLit { lit } => Some(self.mk_head_hc(RigidHead::ByteArrayLit(lit))),
+            App { .. } => self.semantic_app(env, ctx, e, self.ctx.mask(e)),
+            _ => None,
+        }
+    }
+
+    fn semantic_app(&mut self, env: E, ctx: C, e: ExprId, mask: u64) -> Option<V> {
+        let key = (self.cache_env(env, mask), e);
+        match self.tc_cache.eval_cache.find(key) {
+            Ok(Evaluation::Term(v)) => Some(v),
+            Ok(Evaluation::Deferred | Evaluation::Reduced(_)) => None,
+            Ok(Evaluation::Value(value)) => {
+                let v = self.semantic_spine(env, ctx, e);
+                let entry = v.map_or(Evaluation::Reduced(value), Evaluation::Term);
+                self.tc_cache.eval_cache.insert(key, entry);
+                v
+            }
+            Err(at) => {
+                let epoch = self.tc_cache.eval_cache.epoch();
+                let v = self.semantic_spine(env, ctx, e);
+                let entry = v.map_or(Evaluation::Deferred, Evaluation::Term);
+                self.tc_cache.eval_cache.insert_found(at, epoch, key, entry);
+                v
+            }
+        }
+    }
+
+    fn semantic_spine(&mut self, env: E, ctx: C, e: ExprId) -> Option<V> {
+        let mut cursor = e;
+        let mut values = SpineArgs::new();
+        while let App { fun, arg, .. } = self.ctx.ex(cursor) {
+            values.push(self.semantic_atom(env, ctx, arg)?);
+            cursor = fun;
+        }
+        let f = self.semantic_atom(env, ctx, cursor)?;
+        if !self.vals().is_inert_neutral(f) || self.vals().kind(f) == VT::Const(ConstKind::Recursor)
+        {
+            return None;
+        }
+        values.reverse();
+        Some(self.vals_mut().apply_args(f, &values))
+    }
+
+    fn infer_term(&mut self, flag: InferFlag, depth: u32, v: V) -> V {
+        let scope = self.uparam_scope();
+        if let Some(cached) = self.vals().synthesized_type(v)
+            && cached.usable(flag, scope)
+        {
+            return cached.result;
+        }
+        let result = if let Spine::Apps { fun, args } = self.vals().spine(v) {
+            let mut ty = Type::Known(self.infer_term(flag, depth, fun));
+            for i in args {
+                let arg = self.vals().arg(i);
+                let (domain, body) = ty.binder(self, depth);
+                if flag == Check {
+                    let actual = self.infer_term(Check, depth, arg);
+                    let want = domain.force(self, depth);
+                    ensure!(self.conv_types_at(depth, want, actual), "type mismatch");
+                }
+                ty = self.instantiate(depth, body, arg);
+            }
+            ty.force(self, depth)
+        } else if let Some((name, levels)) = self.vals().constant_head(v) {
+            if let (Check, Some(info)) = (flag, self.declar_info) {
+                for &l in self.ctx.levels(levels) {
+                    ensure!(self.ctx.all_uparams_defined(l, info.uparams));
+                }
+            }
+            self.const_head_type(name, levels)
         } else {
-            CheckScope::Unchecked
+            match self.val(v) {
+                Value::Rigid {
+                    head: RigidHead::BVar(_, ty),
+                    ..
+                } => return ty,
+                Value::NatLit { .. } => {
+                    assert!(self.nat_extension);
+                    self.lit_inductive_type(self.ctx.export_file.name_cache.nat)
+                }
+                Value::Rigid {
+                    head: RigidHead::ByteArrayLit(_),
+                    ..
+                } => self.lit_inductive_type(self.ctx.export_file.name_cache.byte_array),
+                Value::Rigid {
+                    head: RigidHead::StrLit(_),
+                    ..
+                } => {
+                    assert!(self.ctx.export_file.config.string_extension);
+                    self.lit_inductive_type(self.ctx.export_file.name_cache.string)
+                }
+                _ => unreachable!(),
+            }
         };
-        self.tc_cache.type_cache.insert(
-            key,
-            CachedType {
-                result: r,
-                checked_under,
-            },
-        );
-        r
+        self.vals_mut()
+            .set_synthesized_type(v, CachedType::new(flag, scope, result));
+        result
     }
 
     #[inline(never)]

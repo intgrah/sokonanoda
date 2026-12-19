@@ -66,9 +66,10 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
                     let term = self.representative(depth, v);
                     self.value_has_ind_occ(depth, term, haystack)
                 }
-                Value::Sort { .. } | Value::NatLit { .. } | Value::StrLit { .. } => false,
+                Value::Sort { .. } | Value::NatLit { .. } => false,
                 Value::Rigid { head, spine, .. } => {
                     let head_hit = match head {
+                        RigidHead::StrLit(_) | RigidHead::ByteArrayLit(_) => false,
                         RigidHead::BVar(_, ty) => self.value_has_ind_occ(depth, ty, haystack),
                         RigidHead::Const(_, n, _) => name_is_ind_occ(&self.ctx, n, haystack),
                     };
@@ -201,7 +202,9 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
             // or the constructor argument's type has to be <= the inductive's
             // type.
             ensure!(
-                st.is_zero.unwrap() || self.ctx.leq(s, st.block_codom.unwrap()),
+                st.flags()
+                    .map_or(st.is_zero.unwrap(), |f| f.is_impredicative)
+                    || self.ctx.leq(s, st.block_codom.unwrap()),
                 "Constructor argument was too large for the corresponding inductive type"
             );
 

@@ -19,6 +19,8 @@ pub(crate) const NO_DECL: u32 = u32::MAX;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum NatRed {
+    ByteArraySize,
+    ByteArrayGetAsNat,
     Succ,
     DivGo,
     ModCoreGo,

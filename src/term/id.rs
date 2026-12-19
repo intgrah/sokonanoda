@@ -40,7 +40,7 @@ macro_rules! ids {
     };
 }
 
-ids!(ExprId, NameId, LevelId, LevelsId, StrId, BigId);
+ids!(ExprId, NameId, LevelId, LevelsId, StrId, ByteArrayId, BigId);
 
 pub(crate) const ANON: NameId = NameId(0);
 pub(crate) const ZERO: LevelId = LevelId(0);

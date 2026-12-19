@@ -146,7 +146,15 @@ pub fn derive_quot<'x, 't: 'x, 'p: 't>(
             name: quot_name,
             uparams: levels_u,
             ty: {
-                let inner = ctx.mk_pi(r_dom, sort_u);
+                let result = if ctx.export_file.format == crate::checker::context::ExportFormat::V32
+                {
+                    let one = ctx.succ(crate::term::id::ZERO);
+                    let level = ctx.max(one, u_level);
+                    ctx.mk_sort(level)
+                } else {
+                    sort_u
+                };
+                let inner = ctx.mk_pi(r_dom, result);
                 ctx.mk_pi(sort_u, inner)
             },
         },

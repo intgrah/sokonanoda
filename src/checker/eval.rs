@@ -18,6 +18,14 @@ mod whnf_cache;
 
 pub(super) use substitution::Substitution;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Evaluation {
+    Term(V),
+    Value(V),
+    Deferred,
+    Reduced(V),
+}
+
 pub(super) enum Projection {
     Expr(E, ExprId),
     Value(V),
@@ -78,12 +86,19 @@ impl TypeChecker<'_, '_> {
             }
             _ => {}
         }
-        let key = self.cache_env(env, node.mask);
-        memo!(
+        let key = (self.cache_env(env, node.mask), e);
+        match memo!(
             self.tc_cache.eval_cache,
-            (key, e),
-            self.eval_no_cache(depth, env, e, node.expr, ty)
-        )
+            key,
+            Evaluation::Value(self.eval_no_cache(depth, env, e, node.expr, ty))
+        ) {
+            Evaluation::Term(v) | Evaluation::Value(v) | Evaluation::Reduced(v) => v,
+            Evaluation::Deferred => {
+                let v = self.eval_no_cache(depth, env, e, node.expr, ty);
+                self.tc_cache.eval_cache.insert(key, Evaluation::Reduced(v));
+                v
+            }
+        }
     }
 
     pub(crate) fn representative(&mut self, depth: u32, mut v: V) -> V {
@@ -122,6 +137,7 @@ impl TypeChecker<'_, '_> {
                 arg,
                 head,
                 right_depth,
+                ..
             } => self.eval_app(depth, env, e, fun, arg, head, right_depth, ty),
             Expr::Pi { binder_type, body } => {
                 let dom = self.eval(depth, env, binder_type);
@@ -147,7 +163,8 @@ impl TypeChecker<'_, '_> {
                 self.do_proj(depth, ty_name, idx, vs)
             }
             Expr::NatLit { lit } => self.mk_natlit_hc(lit),
-            Expr::StringLit { lit } => self.mk_strlit_hc(lit),
+            Expr::StringLit { lit } => self.mk_head_hc(RigidHead::StrLit(lit)),
+            Expr::ByteArrayLit { lit } => self.mk_head_hc(RigidHead::ByteArrayLit(lit)),
         }
     }
 
@@ -159,7 +176,7 @@ impl TypeChecker<'_, '_> {
         fun: ExprId,
         arg: ExprId,
         head: ExprId,
-        right_depth: u16,
+        right_depth: u8,
         ty: Option<V>,
     ) -> V {
         if usize::from(right_depth) > SPINE {
@@ -206,10 +223,11 @@ impl TypeChecker<'_, '_> {
             && matches!(
                 self.val(major),
                 Value::Rigid {
-                    head: RigidHead::Const(ConstKind::Ctor, ..),
+                    head: RigidHead::Const(ConstKind::Ctor, ..)
+                        | RigidHead::StrLit(_)
+                        | RigidHead::ByteArrayLit(_),
                     ..
                 } | Value::NatLit { .. }
-                    | Value::StrLit { .. }
             )
             && let Some(r) = self.fire_recursor(depth, rec, levels, args, major)
         {
@@ -247,6 +265,12 @@ impl TypeChecker<'_, '_> {
         arg: ExprId,
         domain: Option<V>,
     ) -> E {
+        self.bind_with(body_env, body, |tc| {
+            tc.eval_typed(depth, arg_env, arg, domain)
+        })
+    }
+
+    fn bind_with(&mut self, body_env: E, body: ExprId, value: impl FnOnce(&mut Self) -> V) -> E {
         let mask = self.ctx.mask(body);
         let parent = if mask <= 1 {
             let base = self.lsub_base(self.vals().env_lsub(body_env));
@@ -261,7 +285,7 @@ impl TypeChecker<'_, '_> {
             let ignored = self.placeholder();
             return self.env_extend(parent, ignored);
         }
-        let value = self.eval_typed(depth, arg_env, arg, domain);
+        let value = value(self);
         self.env_extend(parent, value)
     }
 
@@ -309,7 +333,7 @@ impl TypeChecker<'_, '_> {
         self.env.get_declar_val(name)
     }
 
-    fn eval_const(&mut self, env: E, e: ExprId, name: NameId, levels: LevelsId) -> V {
+    pub(super) fn eval_const(&mut self, env: E, e: ExprId, name: NameId, levels: LevelsId) -> V {
         let sub = self
             .vals()
             .env_lsub(env)
@@ -324,6 +348,12 @@ impl TypeChecker<'_, '_> {
                 None => levels,
             };
             let kind = match self.env.get_declar(name) {
+                Some(Declar::Theorem { .. })
+                    if self.ctx.export_file.format
+                        == crate::checker::context::ExportFormat::V32 =>
+                {
+                    Some(ConstKind::Axiom)
+                }
                 Some(Declar::Definition { .. } | Declar::Theorem { .. }) => None,
                 Some(Declar::Constructor(_)) => Some(ConstKind::Ctor),
                 Some(Declar::Recursor(_)) => Some(ConstKind::Recursor),
@@ -427,7 +457,9 @@ impl TypeChecker<'_, '_> {
     #[inline]
     pub(super) fn instantiate(&mut self, depth: u32, body: Codomain, arg: V) -> Type {
         match body {
-            Codomain::Eval(clo) => Type::Delayed(self.env_extend(clo.env, arg), clo.body),
+            Codomain::Eval(clo) => {
+                Type::Delayed(self.bind_with(clo.env, clo.body, |_| arg), clo.body)
+            }
             Codomain::Abstract { local, ty } if ty < local => Type::Known(ty),
             Codomain::Abstract { local, ty } => {
                 let mut subst = Substitution::new(local, arg);
@@ -565,6 +597,11 @@ impl TypeChecker<'_, '_> {
         let Some(ind) = self.env.get_inductive(name) else {
             reject!("unknown projection inductive")
         };
+        ensure!(
+            ind.flags.is_none_or(|f| f.has_projections),
+            "projections disabled"
+        );
+        ensure!(ind.num_indices == 0, "projection of an indexed inductive");
         let &[ctor] = &*ind.all_ctor_names else {
             reject!("projection of an inductive without exactly one constructor")
         };
@@ -574,10 +611,14 @@ impl TypeChecker<'_, '_> {
             "projection structure type is not fully applied"
         );
         ensure!(
-            self.env.get_constructor(ctor).is_some(),
-            "unknown projection constructor"
+            self.env
+                .get_constructor(ctor)
+                .is_some_and(|c| idx < c.num_fields),
+            "invalid projection field"
         );
-        let check_prop = matches!(structure, Projection::Expr(..)) && self.is_prop_type(depth, ty);
+        let check_prop = ind.flags.is_none()
+            && matches!(structure, Projection::Expr(..))
+            && self.is_prop_type(depth, ty);
         let fields = self.constructor_fields(depth, ctor, levels, &args[..n]);
         let (mut domain, mut body) = fields.binder(self, depth);
         let mask = match body {
@@ -666,9 +707,14 @@ impl TypeChecker<'_, '_> {
                     ..
                 } => self.const_head_type(n, ls),
                 Value::Unfold { head, .. } => self.const_head_type(head.name, head.levels),
-                Value::StrLit { .. } => {
-                    self.lit_inductive_type(self.ctx.export_file.name_cache.string)
-                }
+                Value::Rigid {
+                    head: RigidHead::ByteArrayLit(_),
+                    ..
+                } => self.lit_inductive_type(self.ctx.export_file.name_cache.byte_array),
+                Value::Rigid {
+                    head: RigidHead::StrLit(_),
+                    ..
+                } => self.lit_inductive_type(self.ctx.export_file.name_cache.string),
                 Value::Proof { proposition, .. } => proposition,
                 _ => unreachable!(),
             }),

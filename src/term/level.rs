@@ -149,6 +149,28 @@ impl TcCtx<'_> {
         self.leq_core(lhs_0, rhs_0, diff) && self.leq_core(lhs_s, rhs_s, diff)
     }
 
+    fn positive_at(&self, level: LevelId, param: LevelId) -> bool {
+        match self.level(level) {
+            Zero => false,
+            Param(_) => level == param,
+            Succ(_) => true,
+            Max(a, b) => self.positive_at(a, param) || self.positive_at(b, param),
+            IMax(_, b) => self.positive_at(b, param),
+        }
+    }
+
+    fn dominates_positive(&self, level: LevelId, param: LevelId, diff: isize) -> bool {
+        match self.level(level) {
+            Zero => false,
+            Param(_) => level == param && diff >= 0,
+            Succ(a) => self.dominates_positive(a, param, diff + 1),
+            IMax(_, b) if !self.positive_at(b, param) => false,
+            Max(a, b) | IMax(a, b) => {
+                self.dominates_positive(a, param, diff) || self.dominates_positive(b, param, diff)
+            }
+        }
+    }
+
     // The more positive it is, the more have been applied to the right side compared to the left side.
     fn leq_core(&mut self, l_in: LevelId, r_in: LevelId, diff: isize) -> bool {
         match (self.level(l_in), self.level(r_in)) {
@@ -160,9 +182,11 @@ impl TcCtx<'_> {
             (Succ(s), _) => self.leq_core(s, r_in, diff - 1),
             (_, Succ(s)) => self.leq_core(l_in, s, diff + 1),
             (Max(a, b), _) => self.leq_core(a, r_in, diff) && self.leq_core(b, r_in, diff),
-            (Param(..) | Zero, Max(x, y)) => {
-                self.leq_core(l_in, x, diff) || self.leq_core(l_in, y, diff)
+            (Param(_), Max(..) | IMax(..)) => {
+                self.dominates_positive(r_in, l_in, diff)
+                    && (diff >= 0 || self.leq_core(ZERO, r_in, diff))
             }
+            (Zero, Max(x, y)) => self.leq_core(l_in, x, diff) || self.leq_core(l_in, y, diff),
             (IMax(a, b), IMax(x, y)) if (a == x) && (b == y) && diff >= 0 => true,
             (IMax(_, b), _) if self.is_param(b) => self.leq_imax_by_cases(b, l_in, r_in, diff),
 

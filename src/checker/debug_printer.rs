@@ -180,6 +180,9 @@ impl std::fmt::Debug for DebugPrinter<'_, '_, ExprId> {
             }
             NatLit { lit } => write!(f, "NLit({})", self.ctx.bignum(lit)),
             StringLit { lit } => write!(f, "SLit({})", self.ctx.string(lit)),
+            crate::term::expr::Expr::ByteArrayLit { lit } => {
+                write!(f, "ByteArrayLit({:02x?})", self.ctx.byte_array(lit))
+            }
         }
     }
 }

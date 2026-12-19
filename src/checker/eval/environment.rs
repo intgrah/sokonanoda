@@ -5,7 +5,7 @@ use crate::checker::cache::memo;
 use crate::checker::tc::TypeChecker;
 use crate::checker::value::{C, ConstKind, E, EMPTY_ENV, EnvView, FAR, LsubId, NEAR, RigidHead, V};
 use crate::term::hash::GOLDEN;
-use crate::term::id::{BigId, ExprId, LevelId, LevelsId, NameId, StrId};
+use crate::term::id::{BigId, ExprId, LevelId, LevelsId, NameId};
 
 impl TypeChecker<'_, '_> {
     #[inline]
@@ -22,10 +22,6 @@ impl TypeChecker<'_, '_> {
 
     pub(crate) fn mk_natlit_hc(&mut self, lit: BigId) -> V {
         self.tc_cache.vals.mk_natlit(lit)
-    }
-
-    pub(crate) fn mk_strlit_hc(&mut self, lit: StrId) -> V {
-        self.tc_cache.vals.mk_strlit(lit)
     }
 
     pub(crate) fn mk_head_hc(&mut self, head: RigidHead) -> V {
@@ -71,7 +67,7 @@ impl TypeChecker<'_, '_> {
     }
 
     #[inline(always)]
-    pub(super) fn cache_env(&mut self, env: E, mask: u64) -> u32 {
+    pub(crate) fn cache_env(&mut self, env: E, mask: u64) -> u32 {
         if mask == 0 {
             return self.vals().env_lsub(env).map_or(0, |ls| ls.raw() + 1);
         }

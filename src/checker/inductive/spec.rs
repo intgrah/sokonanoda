@@ -173,7 +173,10 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         }
     }
     pub(super) fn mk_elim_level(&mut self, st: &mut InductiveCheckState) {
-        if self.large_elim_test(st) {
+        if st
+            .flags()
+            .map_or_else(|| self.large_elim_test(st), |f| f.has_large_elim)
+        {
             let elim_level = self.gen_elim_level(st);
             let elim_level = self.ctx.param(elim_level);
             // Extra work since you want the new thing at the front of the vector (in position 0)

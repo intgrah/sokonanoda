@@ -88,6 +88,7 @@ pub struct Terms {
     pub(crate) exprs: Interner<StoredExpr>,
     pub(crate) wide_loose: FxHashMap<usize, u16>,
     pub(crate) strings: Interner<Box<str>>,
+    pub(crate) byte_arrays: Interner<Box<[u8]>>,
     pub(crate) bignums: Interner<BigUint>,
 }
 
@@ -123,6 +124,7 @@ impl Terms {
             exprs: Interner::default(),
             wide_loose: FxHashMap::default(),
             strings: Interner::with_capacity(input_len / 16384 + 16),
+            byte_arrays: Interner::default(),
             bignums: Interner::default(),
         }
     }
@@ -171,6 +173,12 @@ name_cache! {
     quot_ind = "Quot.ind",
     string = "String",
     string_of_list = "String.ofList",
+    byte_array = "ByteArray",
+    byte_array_size = "ByteArray.size" => ByteArraySize,
+    byte_array_get_as_nat = "ByteArray.getAsNat!" => ByteArrayGetAsNat,
+    array_mk = "Array.mk",
+    uint8 = "UInt8",
+    uint8_of_nat = "UInt8.ofNat",
     nat = "Nat",
     nat_zero = "Nat.zero",
     nat_succ = "Nat.succ" => Succ,

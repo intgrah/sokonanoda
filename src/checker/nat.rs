@@ -25,15 +25,12 @@ pub(crate) fn nat_xor(x: &BigUint, y: &BigUint) -> BigUint {
     x ^ y
 }
 
-fn shift_amount(y: &BigUint) -> Option<u64> {
-    u64::try_from(y).ok()
-}
-
 pub(crate) fn nat_shl(x: BigUint, y: &BigUint) -> BigUint {
     if x.is_zero() {
         return x;
     }
-    let sh = shift_amount(y).expect("Nat.shiftLeft: shift does not fit in a machine word");
+    let sh = u32::try_from(y)
+        .unwrap_or_else(|_| crate::outcome::reject!("Nat.shiftLeft count exceeds u32"));
     x << sh
 }
 

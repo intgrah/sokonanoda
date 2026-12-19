@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::checker::context::{ExportFile, TcCtx};
-use crate::checker::env::{ConstructorData, Declar, DeclarInfo, DeclarMap, InductiveData};
+use crate::checker::env::{
+    ConstructorData, Declar, DeclarInfo, DeclarMap, InductiveData, InductiveFlags,
+};
 use crate::checker::tc::TypeChecker;
 use crate::checker::value::{V, Value};
 use crate::outcome::ensure;
@@ -67,7 +69,7 @@ impl ExportFile {
         cache: &mut crate::checker::cache::TcCache,
         ind: &InductiveData,
     ) -> Vec<Declar> {
-        let &(start, _) = self
+        let &(start, size) = self
             .mutual_block_sizes
             .get(&ind.info.name)
             .expect("missing inductive block boundaries");
@@ -131,6 +133,9 @@ impl ExportFile {
             ctx.with_tc(env_limit, cache, |tc| {
                 tc.check_inductive_specs(&mut st);
             });
+            let is_recursive = st.is_recursive(ctx);
+            st.init_k_target(ctx);
+            st.check_flags(is_recursive);
 
             // The first temporary environment extension, containing any specialized
             // types to deal with nested inductives.
@@ -151,7 +156,6 @@ impl ExportFile {
             // The constructed recursors and rec rules
             let mut recursors = ctx.with_tc_and_env_ext(&ctor_extension, env_limit, cache, |tc| {
                 tc.mk_elim_level(&mut st);
-                st.init_k_target(&tc.ctx);
                 tc.mk_motives(&mut st);
                 tc.mk_minors(&mut st);
                 tc.mk_recursors(&st)
@@ -166,25 +170,40 @@ impl ExportFile {
                 out
             };
 
-            ctx.with_tc_and_env_ext(&recursor_extension, env_limit, cache, |tc| {
-                tc.check_generated_recursors(&st, &recursors);
-                let rec_names: Vec<_> = recursors.iter().map(|rec| rec.info().name).collect();
-                let is_recursive = recursors.iter().any(|rec| {
-                    let Declar::Recursor(rec) = rec else {
-                        unreachable!()
-                    };
-                    rec.rec_rules.iter().any(|rule| {
-                        tc.ctx
-                            .find_const(rule.val, |name| rec_names.contains(&name))
-                    })
+            let mut derived =
+                ctx.with_tc_and_env_ext(&recursor_extension, env_limit, cache, |tc| {
+                    tc.check_generated_recursors(&st, &recursors);
+                    if st.is_nested() {
+                        tc.restore_recursors(&st, &mut recursors, &ind.all_ind_names);
+                    }
+                    tc.mk_declars(&st, &unmodified_tys_ctors, is_recursive)
                 });
-                let mut derived = tc.mk_declars(&st, &unmodified_tys_ctors, is_recursive);
-                if st.is_nested() {
-                    tc.restore_recursors(&st, &mut recursors, &ind.all_ind_names);
-                }
-                derived.extend(recursors);
-                derived
-            })
+            if ind.flags.is_some() {
+                ensure!(
+                    size == derived.len() + recursors.len(),
+                    "wrong recursor count"
+                );
+                let restored = derived
+                    .iter()
+                    .chain(&recursors)
+                    .map(|d| (d.info().name, d.clone()))
+                    .collect();
+                cache.clear();
+                ctx.with_tc_and_env_ext(&restored, env_limit, cache, |tc| {
+                    for rec in &recursors {
+                        let name = rec.info().name;
+                        ensure!(
+                            self.declars
+                                .get_index_of(&name)
+                                .is_some_and(|i| (start..start + size).contains(&i)),
+                            "missing recursor"
+                        );
+                        tc.check_exported_recursor(rec, &self.declars[&name]);
+                    }
+                });
+            }
+            derived.extend(recursors);
+            derived
         }
     }
 }
@@ -212,6 +231,67 @@ pub(crate) struct InductiveCheckState {
 }
 
 impl InductiveCheckState {
+    fn flags(&self) -> Option<InductiveFlags> {
+        self.all_inductives_incl_specialized[0].flags
+    }
+
+    fn is_recursive(&self, ctx: &TcCtx<'_>) -> bool {
+        let members = &self.all_inductives_incl_specialized;
+        members.iter().flat_map(|ind| &ind.ctors).any(|ctor| {
+            let mut ty = ctor.ty;
+            while let crate::term::expr::Expr::Pi { binder_type, body } = ctx.ex(ty) {
+                if ctx.find_const(binder_type, |n| members.iter().any(|ind| ind.name == n)) {
+                    return true;
+                }
+                ty = body;
+            }
+            false
+        })
+    }
+
+    fn check_flags(&self, recursive: bool) {
+        let Some(first) = self.flags() else { return };
+        let members = &self.all_inductives_incl_specialized;
+        ensure!(
+            !first.is_impredicative || self.is_zero.unwrap(),
+            "impredicative type outside Prop"
+        );
+        for (ind, indices) in members.iter().zip(&self.local_indices) {
+            let flags = ind.flags.unwrap();
+            ensure!(
+                flags.is_impredicative == first.is_impredicative,
+                "inconsistent impredicativity"
+            );
+            ensure!(
+                flags.has_large_elim == first.has_large_elim,
+                "inconsistent large elimination"
+            );
+            ensure!(flags.is_k == first.is_k, "inconsistent K flag");
+            if flags.has_projections {
+                ensure!(
+                    ind.ctors.len() == 1 && indices.is_empty() && !flags.is_impredicative,
+                    "invalid projections"
+                );
+            }
+            ensure!(
+                !flags.has_eta || (flags.has_projections && !recursive),
+                "invalid eta"
+            );
+        }
+        if first.has_large_elim {
+            ensure!(
+                !first.is_impredicative,
+                "impredicative type with large elimination"
+            );
+            ensure!(
+                self.is_nonzero.unwrap()
+                    || (members.len() == 1
+                        && (members[0].ctors.is_empty() || first.has_eta || first.is_k)),
+                "invalid large elimination"
+            );
+        }
+    }
+
     /// To be a target for k-like reduction, a type cannot be mutual or nested, must be an inductive
     /// prop, must have only one constructor, and the constructor can take only the type's parameters
     /// as arguments.
@@ -224,7 +304,10 @@ impl InductiveCheckState {
                 }
                 _ => false,
             };
-        self.k_target = Some(is_k_target);
+        self.k_target = Some(self.flags().map_or(is_k_target, |flags| {
+            ensure!(!flags.is_k || is_k_target, "invalid K flag");
+            flags.is_k
+        }));
     }
 
     /// Extend the current environment with new constructors, including modifications
@@ -267,6 +350,7 @@ impl InductiveCheckState {
         let mut env_extension = crate::term::hash::new_fx_index_map();
         for (idx, inductive) in self.all_inductives_incl_specialized.iter().enumerate() {
             let t = Declar::Inductive(InductiveData {
+                flags: inductive.flags,
                 sort: self.block_codom,
                 is_data: self.is_nonzero.unwrap(),
                 info: DeclarInfo {
@@ -333,6 +417,7 @@ impl InductiveCheckState {
 
 #[derive(Debug, Clone)]
 struct IndTyHeader {
+    flags: Option<InductiveFlags>,
     name: NameId,
     ty: ExprId,
     ctors: Vec<CtorHeader>,
@@ -362,6 +447,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
             let num_params = st.num_params();
             let num_indices = u16::try_from(st.local_indices[idx].len()).unwrap();
             out.push(Declar::Inductive(InductiveData {
+                flags: header.flags,
                 sort: st.block_codom,
                 is_data: st.is_nonzero.unwrap(),
                 info,
@@ -459,6 +545,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
             })
             .collect();
         IndTyHeader {
+            flags: t.flags,
             name: t.info.name,
             ty: t.info.ty,
             ctors,

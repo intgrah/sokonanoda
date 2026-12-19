@@ -5,8 +5,8 @@
 use crate::checker::context::TcCtx;
 use crate::outcome::ensure_eq;
 use crate::term::hash::FxHashMap;
-use crate::term::id::{BigId, ExprId, LevelId, LevelsId, NameId, StrId, ZERO};
-use Expr::{App, Const, Lambda, Let, NatLit, Pi, Proj, Sort, StringLit, Var};
+use crate::term::id::{BigId, ByteArrayId, ExprId, LevelId, LevelsId, NameId, StrId, ZERO};
+use Expr::{App, ByteArrayLit, Const, Lambda, Let, NatLit, Pi, Proj, Sort, StringLit, Var};
 use num_bigint::BigUint;
 use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
@@ -17,6 +17,9 @@ pub(crate) type SpineArgs = smallvec::SmallVec<[ExprId; SPINE]>;
 /// Binder names and plicity are presentation metadata and are deliberately omitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Expr {
+    ByteArrayLit {
+        lit: ByteArrayId,
+    },
     /// A string literal.
     StringLit {
         lit: StrId,
@@ -50,7 +53,8 @@ pub enum Expr {
         fun: ExprId,
         arg: ExprId,
         head: ExprId,
-        right_depth: u16,
+        right_depth: u8,
+        applicative: bool,
     },
     Pi {
         binder_type: ExprId,
@@ -111,12 +115,32 @@ impl ExprId {
                 let structure = f(state, structure, 0);
                 ctx(state).mk_proj(ty_name, idx, structure)
             }
-            Var { .. } | Sort { .. } | Const { .. } | StringLit { .. } | NatLit { .. } => self,
+            Var { .. }
+            | Sort { .. }
+            | Const { .. }
+            | StringLit { .. }
+            | ByteArrayLit { .. }
+            | NatLit { .. } => self,
         }
     }
 }
 
 impl Expr {
+    fn applicative(self) -> bool {
+        matches!(
+            self,
+            Var { .. }
+                | Const { .. }
+                | NatLit { .. }
+                | StringLit { .. }
+                | ByteArrayLit { .. }
+                | App {
+                    applicative: true,
+                    ..
+                }
+        )
+    }
+
     #[inline]
     pub(crate) fn any_child(self, mut f: impl FnMut(ExprId, u16) -> bool) -> bool {
         match self {
@@ -131,7 +155,12 @@ impl Expr {
                 ..
             } => f(binder_type, 0) || f(val, 0) || f(body, 1),
             Proj { structure, .. } => f(structure, 0),
-            Var { .. } | Sort { .. } | Const { .. } | StringLit { .. } | NatLit { .. } => false,
+            Var { .. }
+            | Sort { .. }
+            | Const { .. }
+            | StringLit { .. }
+            | ByteArrayLit { .. }
+            | NatLit { .. } => false,
         }
     }
 
@@ -257,6 +286,7 @@ impl ExprNode {
                 arg,
                 head,
                 right_depth,
+                applicative: f.expr.applicative() && a.expr.applicative(),
             },
             loose: f.loose.max(a.loose),
             mask: f.mask | a.mask,
@@ -405,7 +435,7 @@ impl TcCtx<'_> {
             cached
         } else {
             let r = match self.ex(e) {
-                Var { .. } | NatLit { .. } | StringLit { .. } => e,
+                Var { .. } | NatLit { .. } | StringLit { .. } | ByteArrayLit { .. } => e,
                 Sort { level } => {
                     let level = self.subst_level(level, ks, vs);
                     self.mk_sort(level)

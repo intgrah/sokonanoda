@@ -116,7 +116,6 @@ impl TypeChecker<'_, '_> {
                 }
                 Value::Sort { .. }
                 | Value::NatLit { .. }
-                | Value::StrLit { .. }
                 | Value::Rigid { .. }
                 | Value::Unfold { .. } => return v,
             },

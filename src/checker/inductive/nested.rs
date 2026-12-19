@@ -107,6 +107,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
                 let InductiveData {
                     info,
                     all_ctor_names,
+                    flags,
                     ..
                 } = env.get_inductive(member)?;
                 let prefix = self.ctx.str1("_nested");
@@ -139,7 +140,17 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
                         ),
                     });
                 }
+                let flags = flags.map(|f| {
+                    let block = st.flags().unwrap();
+                    crate::checker::env::InductiveFlags {
+                        is_impredicative: block.is_impredicative,
+                        has_large_elim: block.has_large_elim,
+                        has_eta: false,
+                        ..f
+                    }
+                });
                 st.all_inductives_incl_specialized.push(IndTyHeader {
+                    flags,
                     name: specialized,
                     ty,
                     ctors,

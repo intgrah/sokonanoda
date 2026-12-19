@@ -9,7 +9,7 @@ use crate::checker::value::Fibre;
 use crate::config::Config;
 use crate::term::expr::{Expr, ExprNode, StoredExpr};
 use crate::term::hash::{FxHashMap, GOLDEN};
-use crate::term::id::{ANON, BigId, ExprId, LOCAL, LevelId, LevelsId, NameId, StrId};
+use crate::term::id::{ANON, BigId, ByteArrayId, ExprId, LOCAL, LevelId, LevelsId, NameId, StrId};
 use crate::term::intern::{NameCache, Terms};
 use crate::term::level::Level;
 use crate::term::name::{Name, NameDisplay, NameSource, NatRed};
@@ -17,7 +17,15 @@ use bumpalo::Bump;
 use num_bigint::BigUint;
 use std::sync::Arc;
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ExportFormat {
+    #[default]
+    V31,
+    V32,
+}
+
 pub struct ExportFile {
+    pub(crate) format: ExportFormat,
     pub(crate) terms: Terms,
     pub(crate) declars: DeclarMap,
     pub(crate) decl_of: Vec<u32>,
@@ -315,6 +323,19 @@ impl<'t> TcCtx<'t> {
     #[inline(always)]
     pub(crate) fn bignum(&self, b: BigId) -> &BigUint {
         &self.terms(b.is_local()).bignums.items[b.index()]
+    }
+
+    pub(crate) fn byte_array(&self, b: ByteArrayId) -> &[u8] {
+        &self.terms(b.is_local()).byte_arrays.items[b.index()]
+    }
+
+    pub(crate) fn string_bytes(&mut self, s: StrId) -> ByteArrayId {
+        let bytes = self.string(s).as_bytes();
+        if let Some(i) = self.global.byte_arrays.find(bytes) {
+            return ByteArrayId::new(i, false);
+        }
+        let bytes = Box::from(bytes);
+        ByteArrayId::new(self.owned.byte_arrays.intern(bytes), self.local)
     }
 
     pub(crate) fn display(&self, n: NameId) -> NameDisplay<'_, Self> {

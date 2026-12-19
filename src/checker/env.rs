@@ -79,10 +79,22 @@ pub enum Declar {
     Recursor(RecursorData),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(clippy::struct_excessive_bools)]
+pub(crate) struct InductiveFlags {
+    pub(crate) is_impredicative: bool,
+    pub(crate) is_k: bool,
+    pub(crate) has_projections: bool,
+    pub(crate) has_eta: bool,
+    pub(crate) has_large_elim: bool,
+}
+
 /// This structure is what's taken from the export file; it contains enough
 /// information to begin the process of checking an inductive declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InductiveData {
+    pub(crate) flags: Option<InductiveFlags>,
     pub(crate) sort: Option<LevelId>,
     pub(crate) is_data: bool,
     pub(crate) info: DeclarInfo,
@@ -298,7 +310,10 @@ impl<'x> Env<'x> {
 
     pub(crate) fn get_structure(&self, n: NameId) -> Option<&InductiveData> {
         self.get_inductive(n).filter(|ind| {
-            ind.all_ctor_names.len() == 1 && ind.num_indices == 0 && !ind.is_recursive
+            ind.flags.map_or_else(
+                || ind.all_ctor_names.len() == 1 && ind.num_indices == 0 && !ind.is_recursive,
+                |flags| flags.has_eta,
+            )
         })
     }
 

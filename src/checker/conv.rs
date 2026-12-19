@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Jeremy Chen
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::checker::cache::Probe;
+use crate::checker::cache::{Probe, memo};
 use crate::checker::env::{Declar, ReducibilityHint};
 use crate::checker::tc::TypeChecker;
 use crate::checker::value::{
@@ -117,7 +117,26 @@ impl TypeChecker<'_, '_> {
                 self.ctx.eq_antisymm(lx, ly)
             }
             (Value::NatLit { lit: px, .. }, Value::NatLit { lit: py, .. }) => px == py,
-            (Value::StrLit { lit: px, .. }, Value::StrLit { lit: py, .. }) => px == py,
+            (
+                Value::Rigid {
+                    head: RigidHead::StrLit(a),
+                    spine: x,
+                },
+                Value::Rigid {
+                    head: RigidHead::StrLit(b),
+                    spine: y,
+                },
+            ) => a == b && self.unify_spine(depth, x, y, false),
+            (
+                Value::Rigid {
+                    head: RigidHead::ByteArrayLit(a),
+                    spine: x,
+                },
+                Value::Rigid {
+                    head: RigidHead::ByteArrayLit(b),
+                    spine: y,
+                },
+            ) => a == b && self.unify_spine(depth, x, y, false),
 
             (
                 Value::Rigid {
@@ -361,7 +380,11 @@ impl TypeChecker<'_, '_> {
     }
 
     fn unify_iota(&mut self, depth: u32, t: V, t2: V, heads_match: bool) -> bool {
-        if heads_match && self.unify_spine(depth, t, t2, true) {
+        if heads_match
+            && !self.iota_ready(t)
+            && !self.iota_ready(t2)
+            && self.unify_spine(depth, t, t2, true)
+        {
             return true;
         }
         let v1 = self.iota_or_self(depth, t);
@@ -384,6 +407,63 @@ impl TypeChecker<'_, '_> {
         }
     }
 
+    fn partial_eta(&self, v: V) -> bool {
+        let Some((name, _)) = self.vals().constant_head(v) else {
+            return false;
+        };
+        let nargs = self.vals().spine_len(v) as usize;
+        match self.env.get_declar(name) {
+            Some(Declar::Constructor(c)) => {
+                nargs < usize::from(c.num_params) + usize::from(c.num_fields)
+                    && self.env.get_structure(c.inductive_name).is_some()
+            }
+            Some(Declar::Recursor(r)) => {
+                nargs <= r.major_idx()
+                    && r.large_elim
+                    && (r.is_k
+                        || r.get_major_induct(&self.ctx)
+                            .is_some_and(|n| self.env.get_structure(n).is_some()))
+            }
+            _ => false,
+        }
+    }
+
+    fn unit_like(&mut self, depth: u32, ty: V) -> bool {
+        memo!(self.tc_cache.unit_like, ty, self.unit_like_core(depth, ty))
+    }
+
+    fn unit_like_core(&mut self, mut depth: u32, mut ty: V) -> bool {
+        loop {
+            ty = self.force_all(depth, ty);
+            let Value::Pi { domain, body } = self.val(ty) else {
+                break;
+            };
+            let fresh = self.mk_bvar_hc(depth, domain);
+            depth += 1;
+            ty = self.apply_codomain(depth, body, fresh);
+        }
+        let Some((name, levels, params)) = self.vals().as_inductive_app(ty) else {
+            return false;
+        };
+        let Some(ind) = self.env.get_structure(name) else {
+            return false;
+        };
+        let ctor = ind.all_ctor_names[0];
+        let fields = self.env.get_constructor(ctor).unwrap().num_fields;
+        let mut field_ty = self.constructor_fields(depth, ctor, levels, &params);
+        for _ in 0..fields {
+            let (domain, body) = field_ty.binder(self, depth);
+            let d = domain.force(self, depth);
+            if !self.is_prop_type(depth, d) && !self.unit_like(depth, d) {
+                return false;
+            }
+            let fresh = self.mk_bvar_hc(depth, d);
+            depth += 1;
+            field_ty = self.instantiate(depth, body, fresh);
+        }
+        true
+    }
+
     fn unify_cold(&mut self, depth: u32, x: V, y: V) -> bool {
         match (self.val(x), self.val(y)) {
             (Value::Lam { body, .. }, _) if self.vals().kind(y) != VT::Lam => {
@@ -402,14 +482,28 @@ impl TypeChecker<'_, '_> {
             }
             _ => {}
         }
-        if [x, y]
-            .iter()
-            .any(|&v| !self.vals().is_neutral(v) && self.vals().kind(v) != VT::StrLit)
-        {
+        if [x, y].iter().any(|&v| !self.vals().is_neutral(v)) {
             return false;
         }
         let xt = self.neutral_type(depth, x);
         let ty = self.force_all(depth, xt);
+        if self.unit_like(depth, ty) {
+            let yt = self.neutral_type(depth, y);
+            return self.unify(depth, xt, yt);
+        }
+        if let Value::Pi { domain, .. } = self.val(ty) {
+            if !self.partial_eta(x) && !self.partial_eta(y) {
+                return false;
+            }
+            let yt = self.neutral_type(depth, y);
+            if !self.unify(depth, xt, yt) {
+                return false;
+            }
+            let fresh = self.mk_bvar_hc(depth, domain);
+            let lhs = self.apply(depth + 1, x, fresh);
+            let rhs = self.apply(depth + 1, y, fresh);
+            return self.unify(depth + 1, lhs, rhs);
+        }
         let Some((name, levels, params)) = self.vals().as_inductive_app(ty) else {
             return false;
         };

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::checker::cache::{Probe, memo};
+use crate::checker::context::ExportFormat;
 use crate::checker::env::RecursorData;
 use crate::checker::nat::{
     nat_div, nat_gcd, nat_land, nat_lor, nat_mod, nat_shl, nat_shr, nat_sub, nat_xor,
@@ -9,9 +10,8 @@ use crate::checker::nat::{
 use crate::checker::tc::TypeChecker;
 use crate::checker::value::{ConstKind, EMPTY_ENV, RigidHead, Spine, SpineArgs, V, VT, Value};
 use crate::outcome::reject;
-use crate::term::id::{BigId, LevelsId, NameId, StrId};
+use crate::term::id::{BigId, ByteArrayId, LevelsId, NameId, StrId, ZERO};
 use num_bigint::BigUint;
-use num_traits::pow::Pow;
 
 #[derive(Clone, Copy)]
 enum Eliminator<'a> {
@@ -63,15 +63,60 @@ impl<'x> TypeChecker<'x, '_> {
                     .expect("do_proj: nat_lit_to_ctor_val failed");
                 self.do_proj(depth, ty_name, idx, ctor)
             }
-            Value::StrLit { lit, .. } => {
+            Value::Rigid {
+                head: RigidHead::StrLit(lit),
+                ..
+            } if self.vals().is_head(v) => {
+                if self.ctx.export_file.format == ExportFormat::V32 {
+                    if idx == 0 && Some(ty_name) == self.ctx.export_file.name_cache.string {
+                        let bytes = self.ctx.string_bytes(lit);
+                        return self.mk_head_hc(RigidHead::ByteArrayLit(bytes));
+                    }
+                    return self.vals_mut().proj(v, ty_name, idx);
+                }
                 let ctor = self
                     .str_lit_to_ctor_val(depth, lit)
                     .expect("do_proj: str_lit_to_ctor_val failed");
                 self.do_proj(depth, ty_name, idx, ctor)
             }
+            Value::Rigid {
+                head: RigidHead::ByteArrayLit(lit),
+                ..
+            } if idx == 0
+                && Some(ty_name) == self.ctx.export_file.name_cache.byte_array
+                && self.vals().is_head(v) =>
+            {
+                self.byte_array_data(depth, lit)
+            }
             Value::Rigid { .. } | Value::Unfold { .. } => self.vals_mut().proj(v, ty_name, idx),
             _ => reject!("do_proj: not a neutral"),
         }
+    }
+
+    fn byte_array_data(&mut self, depth: u32, lit: ByteArrayId) -> V {
+        let names = self.ctx.export_file.name_cache;
+        let empty = self.ctx.alloc_levels(&[]);
+        let zero = self.ctx.alloc_levels(&[ZERO]);
+        let mut constant = |name: Option<NameId>, levels| {
+            let name = name.unwrap_or_else(|| reject!("missing byte array dependency"));
+            let e = self.ctx.mk_const(name, levels);
+            self.eval_const(EMPTY_ENV, e, name, levels)
+        };
+        let uint8 = constant(names.uint8, empty);
+        let of_nat = constant(names.uint8_of_nat, empty);
+        let nil = constant(names.list_nil, zero);
+        let cons = constant(names.list_cons, zero);
+        let array = constant(names.array_mk, zero);
+        let mut list = self.apply(depth, nil, uint8);
+        for i in (0..self.ctx.byte_array(lit).len()).rev() {
+            let byte = self.ctx.byte_array(lit)[i];
+            let n = self
+                .mk_natlit_val(byte.into())
+                .expect("byte array requires Nat literals");
+            let elem = self.apply(depth, of_nat, n);
+            list = self.apply_many(depth, cons, &[uint8, elem, list]);
+        }
+        self.apply_many(depth, array, &[uint8, list])
     }
 
     #[inline(always)]
@@ -159,7 +204,10 @@ impl<'x> TypeChecker<'x, '_> {
             return None;
         };
         match kind {
-            ConstKind::Recursor => Some(Eliminator::Rec(self.env.get_recursor(name)?, levels)),
+            ConstKind::Recursor => {
+                let rec = self.env.get_recursor(name)?;
+                (!rec.rec_rules.is_empty()).then_some(Eliminator::Rec(rec, levels))
+            }
             ConstKind::Quot => {
                 let cache = self.ctx.export_file.name_cache;
                 if Some(name) == cache.quot_lift {
@@ -204,6 +252,14 @@ impl<'x> TypeChecker<'x, '_> {
         let Some(&raw) = args.get(idx) else {
             return ForceStep::Done;
         };
+        if let Eliminator::Rec(rec, _) = rule
+            && rec.is_k
+            && self.ctx.export_file.format == ExportFormat::V32
+        {
+            return self
+                .fire(depth, v, rule, &args, raw)
+                .map_or(ForceStep::Done, ForceStep::Reduced);
+        }
         let raw = self.representative(depth, raw);
         if let Eliminator::Rec(rec, levels) = rule
             && rec.rec_rules.len() == 1
@@ -284,7 +340,12 @@ impl<'x> TypeChecker<'x, '_> {
             let head_value_node = head_value;
             let arithmetic =
                 self.nat_extension && self.ctx.export_file.nat_red(head.name).is_some();
-            let symbolic = arithmetic && !native;
+            let symbolic = arithmetic
+                && !native
+                && !matches!(
+                    self.ctx.export_file.nat_red(head.name),
+                    Some(crate::term::name::NatRed::Shl | crate::term::name::NatRed::Shr)
+                );
             if v != head_value {
                 let cached = if symbolic {
                     self.tc_cache.arithmetic_delta_cache.get(&v)
@@ -337,6 +398,21 @@ impl<'x> TypeChecker<'x, '_> {
         v
     }
 
+    pub(crate) fn iota_ready(&self, v: V) -> bool {
+        let Some(Eliminator::Rec(rec, _)) = self.eliminator(v) else {
+            return false;
+        };
+        let Some(args) = self.vals().spine_apps(v) else {
+            return false;
+        };
+        args.get(rec.major_idx()).is_some_and(|&major| {
+            let m = self.known_whnf(major).unwrap_or(major);
+            matches!(self.vals().kind(m), VT::NatLit | VT::Const(ConstKind::Ctor))
+                || (rec.all_inductives.first().copied() == self.ctx.export_file.name_cache.nat
+                    && !self.vals().has_free_bvar(m))
+        })
+    }
+
     pub(crate) fn iota_value(&mut self, depth: u32, v: V) -> Option<V> {
         match self.iota_step(depth, v) {
             ForceStep::Reduced(r) => Some(r),
@@ -369,6 +445,9 @@ impl<'x> TypeChecker<'x, '_> {
         args: &[V],
         major: V,
     ) -> Option<V> {
+        if rec.rec_rules.is_empty() {
+            return None;
+        }
         if self.nat_extension
             && rec.all_inductives.first().copied() == self.ctx.export_file.name_cache.nat
             && let Value::NatLit { lit, .. } = self.val(major)
@@ -382,7 +461,7 @@ impl<'x> TypeChecker<'x, '_> {
         let (ctor_name, ctor_args) = self
             .vals()
             .as_ctor_app(major)
-            .or_else(|| self.eta_fields(major, rec))?;
+            .or_else(|| self.eta_fields(depth, major, rec))?;
         let rec_rule = rec
             .rec_rules
             .iter()
@@ -439,7 +518,12 @@ impl<'x> TypeChecker<'x, '_> {
         self.apply_many(depth, result, &args[major_idx + 1..])
     }
 
-    fn eta_fields(&mut self, major: V, rec: &RecursorData) -> Option<(NameId, SpineArgs)> {
+    fn eta_fields(
+        &mut self,
+        depth: u32,
+        major: V,
+        rec: &RecursorData,
+    ) -> Option<(NameId, SpineArgs)> {
         let [rule] = &*rec.rec_rules else { return None };
         if !rec.large_elim || rec.num_indices != 0 || !self.vals().is_neutral(major) {
             return None;
@@ -448,7 +532,13 @@ impl<'x> TypeChecker<'x, '_> {
         let name = ctor.inductive_name;
         self.env.get_structure(name)?;
         let fields = (0..ctor.num_fields)
-            .map(|i| self.vals_mut().proj(major, name, i))
+            .map(|i| {
+                if matches!(self.vals().kind(major), VT::StrLit | VT::ByteArrayLit) {
+                    self.do_proj(depth, name, i, major)
+                } else {
+                    self.vals_mut().proj(major, name, i)
+                }
+            })
             .collect();
         Some((rule.ctor_name, fields))
     }
@@ -457,7 +547,7 @@ impl<'x> TypeChecker<'x, '_> {
         if !rec.is_k {
             return None;
         }
-        if !self.vals().is_neutral(major) {
+        if !self.vals().is_neutral(major) && self.vals().kind(major) != VT::Proof {
             return None;
         }
         let major_ty = self.neutral_type(depth, major);
@@ -490,7 +580,12 @@ impl<'x> TypeChecker<'x, '_> {
     fn major_to_ctor(&mut self, depth: u32, major: V) -> Option<V> {
         match self.val(major) {
             Value::NatLit { lit, .. } => self.nat_lit_to_ctor_val(depth, lit),
-            Value::StrLit { lit, .. } => self.str_lit_to_ctor_val(depth, lit),
+            Value::Rigid {
+                head: RigidHead::StrLit(lit),
+                ..
+            } if self.ctx.export_file.format == ExportFormat::V31 && self.vals().is_head(major) => {
+                self.str_lit_to_ctor_val(depth, lit)
+            }
             _ => None,
         }
     }
@@ -550,6 +645,42 @@ impl<'x> TypeChecker<'x, '_> {
     fn do_nat_red_at(&mut self, depth: u32, name: NameId, args: &[V], deep: bool) -> Option<V> {
         use crate::term::name::NatRed;
         let kind = self.ctx.export_file.nat_red(name)?;
+        if matches!(kind, NatRed::ByteArraySize | NatRed::ByteArrayGetAsNat) {
+            let (array, index) = match (kind, args) {
+                (NatRed::ByteArraySize, [array]) => (*array, None),
+                (NatRed::ByteArrayGetAsNat, [array, i]) => (*array, Some(*i)),
+                _ => return None,
+            };
+            let array = if deep {
+                self.force_all(depth, array)
+            } else {
+                array
+            };
+            let Value::Rigid {
+                head: RigidHead::ByteArrayLit(lit),
+                ..
+            } = self.val(array)
+            else {
+                return None;
+            };
+            if !self.vals().is_head(array) {
+                return None;
+            }
+            let result = if let Some(i) = index {
+                let i = self.value_to_bignum_at(depth, i, deep)?;
+                let bytes = self.ctx.byte_array(lit);
+                BigUint::from(
+                    usize::try_from(i)
+                        .ok()
+                        .and_then(|i| bytes.get(i))
+                        .copied()
+                        .unwrap_or(0),
+                )
+            } else {
+                BigUint::from(self.ctx.byte_array(lit).len())
+            };
+            return self.mk_natlit_val(result);
+        }
         if let NatRed::Succ = kind {
             if args.len() != 1 {
                 return None;
@@ -568,7 +699,12 @@ impl<'x> TypeChecker<'x, '_> {
             if args.len() != 2 {
                 return None;
             }
-            let x = self.value_to_bignum_at(depth, args[0], deep)?;
+            let arg = if deep && matches!(kind, NatRed::Shl | NatRed::Shr) {
+                self.force_all(depth, args[0])
+            } else {
+                args[0]
+            };
+            let x = self.value_to_bignum_at(depth, arg, deep)?;
             let y = self.value_to_bignum_at(depth, args[1], deep)?;
             (x, y)
         };
@@ -576,7 +712,11 @@ impl<'x> TypeChecker<'x, '_> {
             NatRed::Add => self.mk_natlit_val(x + y),
             NatRed::Sub => self.mk_natlit_val(nat_sub(x, y)),
             NatRed::Mul => self.mk_natlit_val(x * y),
-            NatRed::Pow => self.mk_natlit_val(x.pow(y)),
+            NatRed::Pow => {
+                let exp =
+                    u32::try_from(y).unwrap_or_else(|_| reject!("Nat.pow exponent exceeds u32"));
+                self.mk_natlit_val(x.pow(exp))
+            }
             NatRed::Div | NatRed::DivGo => self.mk_natlit_val(nat_div(x, y)),
             NatRed::Mod | NatRed::ModCoreGo => self.mk_natlit_val(nat_mod(x, y)),
             NatRed::Gcd => self.mk_natlit_val(nat_gcd(&x, &y)),
@@ -587,7 +727,7 @@ impl<'x> TypeChecker<'x, '_> {
             NatRed::Shr => self.mk_natlit_val(nat_shr(x, &y)),
             NatRed::Beq => self.bool_val(x == y),
             NatRed::Ble => self.bool_val(x <= y),
-            NatRed::Succ => unreachable!(),
+            NatRed::Succ | NatRed::ByteArraySize | NatRed::ByteArrayGetAsNat => unreachable!(),
         }
     }
 
