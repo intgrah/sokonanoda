@@ -33,7 +33,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
             }
             let fresh = self.mk_bvar_hc(depth, domain);
             env = self.env_extend(env, fresh);
-            cur = self.apply_closure(depth + 1, body, fresh, Some(domain));
+            cur = self.apply_codomain(depth + 1, body, fresh);
             depth += 1;
             i += 1;
         }
@@ -65,7 +65,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
                 indices.push(binder_type);
             }
             let fresh = self.mk_bvar_hc(depth, domain);
-            cur = self.apply_closure(depth + 1, body, fresh, Some(domain));
+            cur = self.apply_codomain(depth + 1, body, fresh);
             depth += 1;
             i += 1;
         }
@@ -103,7 +103,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         while let Value::Pi { domain, body, .. } = self.val(cur) {
             let fresh = self.mk_bvar_hc(depth, domain);
             let level = depth;
-            cur = self.apply_closure(depth + 1, body, fresh, Some(domain));
+            cur = self.apply_codomain(depth + 1, body, fresh);
             depth += 1;
             if rem_params != 0 {
                 rem_params -= 1;

@@ -6,7 +6,7 @@ use crate::checker::cache::memo;
 use crate::checker::context::TcCtx;
 use crate::checker::tc::TypeChecker;
 use crate::checker::value::{
-    Closure, ConstKind, EMPTY_ENV, Elim, RigidHead, S, Spine, SpineArgs, V, Value,
+    Closure, Codomain, ConstKind, EMPTY_ENV, RigidHead, S, Spine, SpineArgs, V, Value,
 };
 use crate::outcome::{ensure, reject};
 use crate::term::expr::Expr::{App, Const, Pi, Var};
@@ -34,7 +34,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
                 "non-positive occurrence"
             );
             let fresh = self.mk_bvar_hc(depth, domain);
-            cur = self.apply_closure(depth + 1, body, fresh, Some(domain));
+            cur = self.apply_codomain(depth + 1, body, fresh);
             depth += 1;
         }
     }
@@ -81,28 +81,35 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
                 Value::Lam { body, .. } => {
                     let dom = self.lam_domain(depth, v);
                     self.value_has_ind_occ(depth, dom, haystack)
-                        || self.closure_has_ind_occ(depth, &body, haystack)
+                        || self.closure_has_ind_occ(depth, body, haystack)
                 }
                 Value::Pi { domain, body, .. } => {
-                    let (domain, body) = (domain, body);
                     self.value_has_ind_occ(depth, domain, haystack)
-                        || self.closure_has_ind_occ(depth, &body, haystack)
+                        || match body {
+                            Codomain::Eval(clo) => self.closure_has_ind_occ(depth, clo, haystack),
+                            Codomain::Abstract { ty, .. } => {
+                                self.value_has_ind_occ(depth + 1, ty, haystack)
+                            }
+                        }
                 }
             }
         )
     }
     fn spine_has_ind_occ(&mut self, depth: u32, mut spine: S, haystack: &[ExprId]) -> bool {
-        while let Spine::Snoc { prev, elim } = self.vals().spine(spine) {
-            if let Elim::App(a) = elim
-                && self.value_has_ind_occ(depth, a, haystack)
-            {
-                return true;
-            }
-            spine = prev;
+        loop {
+            spine = match self.vals().spine(spine) {
+                Spine::Empty => return false,
+                Spine::Proj { prev, .. } => prev,
+                Spine::Apps { fun, mut args } => {
+                    if args.any(|i| self.value_has_ind_occ(depth, self.vals().arg(i), haystack)) {
+                        return true;
+                    }
+                    fun
+                }
+            };
         }
-        false
     }
-    fn closure_has_ind_occ(&mut self, depth: u32, clo: &Closure, haystack: &[ExprId]) -> bool {
+    fn closure_has_ind_occ(&mut self, depth: u32, clo: Closure, haystack: &[ExprId]) -> bool {
         if has_ind_occ(&self.ctx, clo.body, haystack) {
             return true;
         }
@@ -182,7 +189,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
             ensure!(self.conv_types_at(depth, domain, expected), "def_eq failed");
             let fresh = self.mk_bvar_hc(depth, domain);
             env = self.env_extend(env, fresh);
-            cur = self.apply_closure(depth + 1, body, fresh, Some(domain));
+            cur = self.apply_codomain(depth + 1, body, fresh);
             depth += 1;
         }
         // Non-param constructor args.
@@ -201,7 +208,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
             // Assert that there are no non-positive occurrences in the constructor.
             self.check_positivity1(st, domain, depth);
             let fresh = self.mk_bvar_hc(depth, domain);
-            cur = self.apply_closure(depth + 1, body, fresh, Some(domain));
+            cur = self.apply_codomain(depth + 1, body, fresh);
             depth += 1;
         }
         // The end of the constructor has to be of the form `parentIndConst params* indices*`
@@ -263,7 +270,7 @@ fn check_uniform_inductive_occurrences_at(
     }
     let mut head = e;
     let mut args_rev = Vec::new();
-    while let App { fun, arg } = ctx.ex(head) {
+    while let App { fun, arg, .. } = ctx.ex(head) {
         args_rev.push(arg);
         head = fun;
     }

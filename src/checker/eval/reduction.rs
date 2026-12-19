@@ -7,9 +7,7 @@ use crate::checker::nat::{
     nat_div, nat_gcd, nat_land, nat_lor, nat_mod, nat_shl, nat_shr, nat_sub, nat_xor,
 };
 use crate::checker::tc::TypeChecker;
-use crate::checker::value::{
-    ConstKind, EMPTY_ENV, Elim, RigidHead, Spine, SpineArgs, V, VT, Value,
-};
+use crate::checker::value::{ConstKind, EMPTY_ENV, RigidHead, Spine, SpineArgs, V, VT, Value};
 use crate::outcome::reject;
 use crate::term::id::{BigId, LevelsId, NameId, StrId};
 use num_bigint::BigUint;
@@ -51,8 +49,8 @@ impl<'x> TypeChecker<'x, '_> {
                     && ctor.inductive_name == ty_name
                 {
                     let np = usize::from(ctor.num_params);
-                    if let Some(Elim::App(field)) =
-                        self.vals().spine_get(spine, np + usize::from(idx))
+                    if let Some(args) = self.vals().arguments(spine)
+                        && let Some(&field) = args.get(np + usize::from(idx))
                     {
                         return field;
                     }
@@ -195,7 +193,7 @@ impl<'x> TypeChecker<'x, '_> {
             return ForceStep::Done;
         };
         let Some(args) = self.vals().spine_apps(v) else {
-            let result = self.reduce_projected(depth, v);
+            let result = self.reduce_projected(depth, v, |tc, f| tc.iota_value(depth, f));
             self.vals_mut().set_step(v, result.unwrap_or(v));
             return result.map_or(ForceStep::Done, ForceStep::Reduced);
         };
@@ -221,20 +219,30 @@ impl<'x> TypeChecker<'x, '_> {
             .map_or(ForceStep::Done, ForceStep::Reduced)
     }
 
-    fn reduce_projected(&mut self, depth: u32, mut v: V) -> Option<V> {
-        let mut suffix = smallvec::SmallVec::<[Elim; 4]>::new();
+    fn reduce_projected(
+        &mut self,
+        depth: u32,
+        mut v: V,
+        reduce: impl FnOnce(&mut Self, V) -> Option<V>,
+    ) -> Option<V> {
+        let mut suffix = smallvec::SmallVec::<[V; 4]>::new();
         while self.vals().has_proj(v) {
-            let Spine::Snoc { prev, elim } = self.vals().spine(v) else {
-                unreachable!()
+            suffix.push(v);
+            v = match self.vals().spine(v) {
+                Spine::Apps { fun, .. } => fun,
+                Spine::Proj { prev, .. } => prev,
+                Spine::Empty => unreachable!(),
             };
-            suffix.push(elim);
-            v = prev;
         }
-        let mut cur = self.iota_value(depth, v)?;
-        for elim in suffix.into_iter().rev() {
-            cur = match elim {
-                Elim::App(a) => self.apply(depth, cur, a),
-                Elim::Proj(name, idx) => self.do_proj(depth, name, idx, cur),
+        let mut cur = reduce(self, v)?;
+        for s in suffix.into_iter().rev() {
+            cur = match self.vals().spine(s) {
+                Spine::Apps { args, .. } => {
+                    let xs: SpineArgs = args.map(|i| self.vals().arg(i)).collect();
+                    self.apply_many(depth, cur, &xs)
+                }
+                Spine::Proj { name, idx, .. } => self.do_proj(depth, name, idx, cur),
+                Spine::Empty => unreachable!(),
             };
         }
         Some(cur)
@@ -313,24 +321,12 @@ impl<'x> TypeChecker<'x, '_> {
             if v == head_value_node {
                 return head_value;
             }
-            let cur = if let Some(args) = self.vals().spine_apps(spine) {
-                self.apply_many(depth, head_value, &args)
-            } else {
-                let elims: smallvec::SmallVec<[Elim; 8]> = self.vals().elims_rev(spine).collect();
-                let mut cur = head_value;
-                let mut args = SpineArgs::new();
-                for elim in elims.into_iter().rev() {
-                    match elim {
-                        Elim::App(a) => args.push(a),
-                        Elim::Proj(name, idx) => {
-                            cur = self.apply_many(depth, cur, &args);
-                            args.clear();
-                            cur = self.do_proj(depth, name, idx, cur);
-                        }
-                    }
-                }
-                self.apply_many(depth, cur, &args)
-            };
+            let cur = self
+                .reduce_projected(depth, spine, |tc, f| {
+                    let args = tc.vals().spine_apps(f).expect("unprojected spine");
+                    Some(tc.apply_many(depth, head_value, &args))
+                })
+                .expect("unfolded head");
             if symbolic {
                 self.tc_cache.arithmetic_delta_cache.insert(v, cur);
             } else {
@@ -536,17 +532,10 @@ impl<'x> TypeChecker<'x, '_> {
         else {
             return None;
         };
-        if Some(qmk_head) != cache.quot_mk
-            || self.vals().spine_len(qmk_spine) != 3
-            || self.vals().has_proj(qmk_spine)
-        {
+        if Some(qmk_head) != cache.quot_mk {
             return None;
         }
-        let Spine::Snoc {
-            elim: Elim::App(last),
-            ..
-        } = self.vals().spine(qmk_spine)
-        else {
+        let &[_, _, last] = self.vals().arguments(qmk_spine)? else {
             return None;
         };
         let f = *args.get(3)?;
@@ -645,9 +634,7 @@ impl<'x> TypeChecker<'x, '_> {
                         return Some(BigUint::from(succs));
                     }
                     if Some(name) == self.ctx.export_file.name_cache.nat_succ
-                        && let Spine::Snoc { prev, elim, .. } = self.vals().spine(spine)
-                        && self.vals().is_head(prev)
-                        && let Elim::App(a) = elim
+                        && let Some(&[a]) = self.vals().arguments(spine)
                     {
                         succs += 1;
                         cur = a;

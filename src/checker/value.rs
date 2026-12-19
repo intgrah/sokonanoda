@@ -6,6 +6,8 @@ use crate::checker::ptrmap::PtrMap;
 use crate::term::expr::{FAR_VARS, NEAR_VARS};
 use crate::term::hash::GOLDEN;
 use crate::term::id::{BigId, ExprId, LevelId, LevelsId, NameId, StrId};
+use hashbrown::{HashTable, hash_table::Entry};
+use std::ops::Range;
 
 macro_rules! store_ids {
     ($($name:ident),*) => {
@@ -52,13 +54,11 @@ fn at_mut<T>(items: &mut [T], i: usize) -> &mut T {
     unsafe { items.get_unchecked_mut(i) }
 }
 
-const APP_ACTIVE: u32 = 1 << 31;
-
 #[inline(always)]
 fn next_id(len: usize) -> u32 {
     u32::try_from(len)
         .ok()
-        .filter(|&i| i < APP_ACTIVE)
+        .filter(|&i| i < 1 << 31)
         .expect("value store exceeds 2^31 entries")
 }
 
@@ -76,8 +76,13 @@ pub(crate) const EMPTY_CTX: C = CtxId(0);
 #[derive(Debug, Clone, Copy)]
 pub struct Closure {
     pub env: E,
-    pub ctx: Option<C>,
     pub body: ExprId,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Codomain {
+    Eval(Closure),
+    Abstract { local: V, ty: V },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -150,12 +155,6 @@ pub struct UnfoldHead {
     pub levels: LevelsId,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Elim {
-    App(V),
-    Proj(NameId, u16),
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fibre {
     Proof,
@@ -190,7 +189,7 @@ pub enum Value {
     },
     Pi {
         domain: V,
-        body: Closure,
+        body: Codomain,
     },
     Sort {
         level: LevelId,
@@ -354,17 +353,19 @@ struct CtxNode {
     rest: C,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Spine {
     Empty,
-    Snoc { prev: S, elim: Elim },
+    Apps { fun: V, args: Range<usize> },
+    Proj { prev: V, name: NameId, idx: u16 },
 }
 
 pub(crate) struct Vals {
     nodes: Vec<VNode>,
     keys: Vec<u64>,
     table: PtrMap<(u64, u64, u32), V>,
-    apps: PtrMap<(V, V), u32>,
+    apps: HashTable<(u64, V)>,
+    args: Vec<V>,
     memoized: Vec<V>,
     types: Vec<Type>,
     envs: Vec<EnvNode>,
@@ -376,38 +377,14 @@ pub(crate) struct Vals {
     lsubs: Vec<LevelSub>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum AppEntry {
-    Inert(V),
-    Active(V),
-    Vacant(usize, u8),
-}
-
-impl Closure {
-    pub fn mk_eval(env: E, body: ExprId) -> Self {
-        Self {
-            env,
-            ctx: None,
-            body,
-        }
-    }
-
-    pub fn mk_infer(env: E, ctx: C, body: ExprId) -> Self {
-        Self {
-            env,
-            ctx: Some(ctx),
-            body,
-        }
-    }
-}
-
 impl Vals {
     pub(crate) fn new() -> Self {
         let mut vals = Vals {
             nodes: Vec::new(),
             keys: Vec::new(),
             table: Reset::with_cap(SESSION),
-            apps: Reset::with_cap(SESSION),
+            apps: HashTable::new(),
+            args: Vec::new(),
             memoized: Vec::new(),
             types: Vec::new(),
             envs: Vec::new(),
@@ -426,7 +403,8 @@ impl Vals {
         self.nodes.clear();
         self.keys.clear();
         self.table.reset_shrink();
-        self.apps.reset_shrink();
+        self.apps.clear();
+        self.args.clear();
         self.memoized.clear();
         self.types.clear();
         self.envs.clear();
@@ -467,6 +445,7 @@ impl Vals {
 
     pub(crate) fn reset(&mut self, keep: usize) {
         let held = self.nodes.capacity() * size_of::<VNode>()
+            + self.args.capacity() * size_of::<V>()
             + self.types.capacity() * size_of::<Type>()
             + self.keys.capacity() * size_of::<u64>()
             + self.envs.capacity() * size_of::<EnvNode>()
@@ -482,6 +461,7 @@ impl Vals {
 
     pub(crate) fn used_bytes(&self) -> usize {
         self.nodes.len() * size_of::<VNode>()
+            + self.args.len() * size_of::<V>()
             + self.types.len() * size_of::<Type>()
             + self.keys.len() * size_of::<u64>()
             + self.envs.len() * size_of::<EnvNode>()
@@ -521,14 +501,23 @@ impl Vals {
             },
             VT::Lam => Value::Lam {
                 binder_type: ExprId::from_raw(n.b),
-                body: Closure::mk_eval(EnvId(n.a), ExprId::from_raw(n.c)),
+                body: Closure {
+                    env: EnvId(n.a),
+                    body: ExprId::from_raw(n.c),
+                },
             },
             VT::Pi => Value::Pi {
                 domain: VId(n.a),
-                body: Closure {
-                    env: EnvId(n.b),
-                    ctx: n.d.checked_sub(1).map(CtxId),
-                    body: ExprId::from_raw(n.c),
+                body: if n.d == 0 {
+                    Codomain::Eval(Closure {
+                        env: EnvId(n.b),
+                        body: ExprId::from_raw(n.c),
+                    })
+                } else {
+                    Codomain::Abstract {
+                        local: VId(n.d),
+                        ty: VId(n.c),
+                    }
                 },
             },
             VT::BVar => {
@@ -562,14 +551,15 @@ impl Vals {
     pub(crate) fn spine(&self, s: S) -> Spine {
         let n = self.node(s);
         if n.flags & IS_APP != 0 {
-            Spine::Snoc {
-                prev: VId(n.a),
-                elim: Elim::App(VId(n.b)),
+            Spine::Apps {
+                fun: VId(n.a),
+                args: self.app_range(n),
             }
         } else if n.flags & IS_PROJ != 0 {
-            Spine::Snoc {
+            Spine::Proj {
                 prev: VId(n.a),
-                elim: Elim::Proj(NameId::from_raw(n.b), n.loose),
+                name: NameId::from_raw(n.b),
+                idx: n.loose,
             }
         } else {
             Spine::Empty
@@ -593,13 +583,13 @@ impl Vals {
     }
 
     #[inline(always)]
-    pub(crate) fn constant_spine(&self, v: V) -> Option<(NameId, LevelsId, u32)> {
+    pub(crate) fn constant_head(&self, v: V) -> Option<(NameId, LevelsId)> {
         let n = self.node(v);
         if n.flags & SPINE_PROJ != 0 || !matches!(n.kind, VT::Unfold | VT::Const(_)) {
             return None;
         }
         let h = self.node(spine_head(v, n));
-        Some((NameId::from_raw(h.a), LevelsId::from_raw(h.b), spine_len(n)))
+        Some((NameId::from_raw(h.a), LevelsId::from_raw(h.b)))
     }
 
     #[inline(always)]
@@ -700,11 +690,15 @@ impl Vals {
     fn compute_key(&mut self, v: V) -> (u64, bool) {
         let n = *self.node(v);
         if n.flags & IS_APP != 0 {
-            let (f, a) = (VId(n.a), VId(n.b));
-            return (
-                kmix(self.digest(f), self.digest(a)),
-                self.is_closed(f) && self.is_closed(a),
-            );
+            let f = VId(n.a);
+            let mut digest = self.digest(f);
+            let mut closed = self.is_closed(f);
+            for i in self.app_range(&n) {
+                let a = self.args[i];
+                digest = kmix(digest, self.digest(a));
+                closed &= self.is_closed(a);
+            }
+            return (digest, closed);
         }
         if n.flags & IS_PROJ != 0 {
             let s = VId(n.a);
@@ -727,7 +721,7 @@ impl Vals {
             ),
             _ => match self.val(v) {
                 Value::Proof { env, term, .. } => {
-                    let (e, closed) = self.env_slots_key(env, n.loose);
+                    let (e, closed) = self.env_slots_key(env);
                     (
                         kmix(kmix(KeyTag::Proof.u64(), term.raw().into()), e),
                         closed,
@@ -735,12 +729,17 @@ impl Vals {
                 }
                 Value::Rigid { head, .. } => self.head_key(head),
                 Value::Lam { binder_type, body } => {
-                    let (b, c) = self.closure_key(&body, n.loose);
+                    let (b, c) = self.closure_key(body);
                     let h = kmix(KeyTag::Lam.u64(), u64::from(binder_type.raw()));
                     (kmix(h, b), c)
                 }
                 Value::Pi { domain, body } => {
-                    let (b, c) = self.closure_key(&body, n.loose);
+                    let (b, c) = match body {
+                        Codomain::Eval(clo) => self.closure_key(clo),
+                        Codomain::Abstract { local, ty } => {
+                            (kmix(local.raw().into(), ty.raw().into()), false)
+                        }
+                    };
                     let d = self.digest(domain);
                     (
                         kmix(kmix(KeyTag::Pi.u64(), d), b),
@@ -765,7 +764,8 @@ impl Vals {
         }
     }
 
-    fn env_slots_key(&mut self, env: E, count: u16) -> (u64, bool) {
+    fn env_slots_key(&mut self, env: E) -> (u64, bool) {
+        let count = u16::try_from(self.env_len(env)).unwrap_or(u16::MAX);
         let mut d = self.lsub_key(self.env_lsub(env));
         let mut closed = true;
         for i in 0..count {
@@ -777,9 +777,9 @@ impl Vals {
         (d, closed)
     }
 
-    fn closure_key(&mut self, clo: &Closure, loose: u16) -> (u64, bool) {
-        let (e, c) = self.env_slots_key(clo.env, loose.saturating_sub(1));
-        (kmix(u64::from(clo.body.raw()), e), c && clo.ctx.is_none())
+    fn closure_key(&mut self, clo: Closure) -> (u64, bool) {
+        let (e, c) = self.env_slots_key(clo.env);
+        (kmix(u64::from(clo.body.raw()), e), c)
     }
 
     pub fn lsub_key(&self, lsub: Option<LsubId>) -> u64 {
@@ -914,27 +914,34 @@ impl Vals {
     }
 
     #[inline]
-    pub fn elims_rev(&self, s: S) -> ElimsRev<'_> {
-        ElimsRev { vals: self, cur: s }
+    fn app_range(&self, n: &VNode) -> Range<usize> {
+        let start = n.b as usize;
+        let len = if n.flags & SPINE_PROJ == 0 {
+            n.d
+        } else {
+            n.d - self.spine_len(VId(n.a))
+        };
+        start..start + len as usize
     }
 
-    pub fn spine_get(&self, s: S, i: usize) -> Option<Elim> {
-        let steps = (self.spine_len(s) as usize).checked_sub(i + 1)?;
-        self.elims_rev(s).nth(steps)
+    #[inline]
+    pub(crate) fn arg(&self, i: usize) -> V {
+        self.args[i]
+    }
+
+    pub(crate) fn arguments(&self, s: S) -> Option<&[V]> {
+        let n = self.node(s);
+        if n.flags & SPINE_PROJ != 0 {
+            None
+        } else if n.flags & IS_APP != 0 {
+            Some(&self.args[self.app_range(n)])
+        } else {
+            Some(&[])
+        }
     }
 
     pub(crate) fn spine_apps(&self, s: S) -> Option<SpineArgs> {
-        if self.has_proj(s) {
-            return None;
-        }
-        let mut args = SpineArgs::with_capacity(self.spine_len(s) as usize);
-        let mut cur = self.node(s);
-        while cur.flags & IS_APP != 0 {
-            args.push(VId(cur.b));
-            cur = self.node(VId(cur.a));
-        }
-        args.reverse();
-        Some(args)
+        self.arguments(s).map(SpineArgs::from_slice)
     }
 
     pub(crate) fn as_inductive_app(&self, v: V) -> Option<(NameId, LevelsId, SpineArgs)> {
@@ -1005,47 +1012,54 @@ impl Vals {
         })
     }
 
-    #[inline(always)]
-    pub(crate) fn find_app(&self, f: V, a: V) -> AppEntry {
-        match self.apps.find((f, a)) {
-            Ok(v) if v & APP_ACTIVE == 0 => AppEntry::Inert(VId(v)),
-            Ok(v) => AppEntry::Active(VId(v & !APP_ACTIVE)),
-            Err((i, tag)) => AppEntry::Vacant(i, tag),
+    pub(crate) fn apply_args(&mut self, f: V, args: &[V]) -> V {
+        if args.is_empty() {
+            return f;
         }
-    }
-
-    #[inline(always)]
-    pub(crate) fn app(&mut self, f: V, a: V) -> V {
-        self.app_at(f, a, self.find_app(f, a))
-    }
-
-    #[inline(always)]
-    pub(crate) fn app_at(&mut self, f: V, a: V, entry: AppEntry) -> V {
-        match entry {
-            AppEntry::Inert(v) | AppEntry::Active(v) => v,
-            AppEntry::Vacant(i, tag) => self.app_new((i, tag), f, a),
+        if let Spine::Apps { fun, args: prefix } = self.spine(f) {
+            let mut all = SpineArgs::from_slice(&self.args[prefix]);
+            all.extend_from_slice(args);
+            return self.intern_app(fun, &all);
         }
+        self.intern_app(f, args)
     }
 
-    #[inline(never)]
-    fn app_new(&mut self, slot: (usize, u8), f: V, a: V) -> V {
+    fn intern_app(&mut self, f: V, args: &[V]) -> V {
+        let hash = crate::hash64!(f, args);
         let fl = *self.node(f);
-        let flags = (fl.flags | (self.node(a).flags & HAS_BVAR)) & SPINE_FLAGS;
-        let id = self.push_node(VNode {
+        let len = u32::try_from(spine_len(&fl) as usize + args.len()).expect("spine exceeds u32");
+        let entry = self.apps.entry(
+            hash,
+            |&(_, v)| {
+                let n = at(&self.nodes, v.index());
+                n.a == f.0 && n.d == len && &self.args[n.b as usize..][..args.len()] == args
+            },
+            |&(h, _)| h,
+        );
+        let slot = match entry {
+            Entry::Occupied(hit) => return hit.get().1,
+            Entry::Vacant(slot) => slot,
+        };
+        let mut flags = fl.flags & SPINE_FLAGS;
+        if args
+            .iter()
+            .any(|v| at(&self.nodes, v.index()).flags & HAS_BVAR != 0)
+        {
+            flags |= HAS_BVAR;
+        }
+        let start = u32::try_from(self.args.len()).expect("argument store exceeds u32");
+        self.args.extend_from_slice(args);
+        let id = VId(next_id(self.nodes.len()));
+        self.nodes.push(VNode {
             kind: fl.kind,
             flags: flags | IS_APP,
             a: f.0,
-            b: a.0,
+            b: start,
             c: spine_head(f, &fl).0,
-            d: spine_len(&fl) + 1,
+            d: len,
             ..BLANK
         });
-        let active = if flags & HEAD_ACTIVE != 0 {
-            APP_ACTIVE
-        } else {
-            0
-        };
-        self.apps.insert_at(slot, (f, a), id.0 | active);
+        slot.insert((hash, id));
         id
     }
 
@@ -1063,10 +1077,9 @@ impl Vals {
         })
     }
 
-    pub(crate) fn mk_proof(&mut self, proposition: V, env: E, term: ExprId, loose: u16) -> V {
+    pub(crate) fn mk_proof(&mut self, proposition: V, env: E, term: ExprId) -> V {
         self.intern(VNode {
             kind: VT::Proof,
-            loose,
             a: proposition.0,
             b: env.0,
             c: term.raw(),
@@ -1074,11 +1087,9 @@ impl Vals {
         })
     }
 
-    pub(crate) fn mk_lam(&mut self, binder_type: ExprId, body: Closure, loose: u16) -> V {
-        debug_assert!(body.ctx.is_none());
+    pub(crate) fn mk_lam(&mut self, binder_type: ExprId, body: Closure) -> V {
         self.intern(VNode {
             kind: VT::Lam,
-            loose,
             a: body.env.0,
             b: binder_type.raw(),
             c: body.body.raw(),
@@ -1086,14 +1097,32 @@ impl Vals {
         })
     }
 
-    pub(crate) fn mk_pi(&mut self, domain: V, body: Closure, loose: u16) -> V {
+    pub(crate) fn mk_pi(&mut self, domain: V, body: Closure) -> V {
         self.intern(VNode {
             kind: VT::Pi,
-            loose,
             a: domain.0,
             b: body.env.0,
             c: body.body.raw(),
-            d: body.ctx.map_or(0, |c| c.0 + 1),
+            ..BLANK
+        })
+    }
+
+    pub(crate) fn fresh_local(&mut self, domain: V) -> V {
+        self.push_node(VNode {
+            kind: VT::BVar,
+            flags: HAS_BVAR,
+            a: !next_id(self.nodes.len()),
+            b: domain.0,
+            ..BLANK
+        })
+    }
+
+    pub(crate) fn abstract_pi(&mut self, local: V, ty: V) -> V {
+        self.intern(VNode {
+            kind: VT::Pi,
+            a: self.node(local).b,
+            c: ty.0,
+            d: local.0,
             ..BLANK
         })
     }
@@ -1231,24 +1260,6 @@ impl Vals {
         };
         self.ctxs.push(CtxNode { ty, run, rest });
         id
-    }
-}
-
-pub struct ElimsRev<'a> {
-    vals: &'a Vals,
-    cur: S,
-}
-
-impl Iterator for ElimsRev<'_> {
-    type Item = Elim;
-
-    #[inline]
-    fn next(&mut self) -> Option<Elim> {
-        let Spine::Snoc { prev, elim, .. } = self.vals.spine(self.cur) else {
-            return None;
-        };
-        self.cur = prev;
-        Some(elim)
     }
 }
 

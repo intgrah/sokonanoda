@@ -5,7 +5,8 @@ use crate::checker::cache::Probe;
 use crate::checker::env::{Declar, ReducibilityHint};
 use crate::checker::tc::TypeChecker;
 use crate::checker::value::{
-    ConstKind, E, EMPTY_ENV, Elim, EnvView, Fibre, RigidHead, S, Spine, UnfoldHead, V, VT, Value,
+    Codomain, ConstKind, E, EMPTY_ENV, EnvView, Fibre, RigidHead, S, Spine, UnfoldHead, V, VT,
+    Value,
 };
 use crate::term::id::{ExprId, LevelId, NameId};
 
@@ -160,9 +161,9 @@ impl TypeChecker<'_, '_> {
                     ..
                 },
             ) => {
-                if bx.body == by.body
-                    && dx == dy
-                    && bx.ctx == by.ctx
+                if dx == dy
+                    && let (Codomain::Eval(bx), Codomain::Eval(by)) = (bx, by)
+                    && bx.body == by.body
                     && self.envs_ptr_equal(bx.env, by.env)
                 {
                     return true;
@@ -171,8 +172,8 @@ impl TypeChecker<'_, '_> {
                     return false;
                 }
                 let fresh = self.mk_bvar_hc(depth, dx);
-                let vx = self.apply_closure(depth + 1, bx, fresh, Some(dx));
-                let vy = self.apply_closure(depth + 1, by, fresh, Some(dx));
+                let vx = self.apply_codomain(depth + 1, bx, fresh);
+                let vy = self.apply_codomain(depth + 1, by, fresh);
                 self.unify(depth + 1, vx, vy)
             }
 
@@ -186,8 +187,8 @@ impl TypeChecker<'_, '_> {
                     return false;
                 }
                 let fresh = self.mk_bvar_hc(depth, dx);
-                let vx = self.apply_closure(depth + 1, bx, fresh, None);
-                let vy = self.apply_closure(depth + 1, by, fresh, None);
+                let vx = self.apply_closure(depth + 1, bx, fresh);
+                let vy = self.apply_closure(depth + 1, by, fresh);
                 self.unify(depth + 1, vx, vy)
             }
 
@@ -268,17 +269,29 @@ impl TypeChecker<'_, '_> {
         if self.vals().spine_len(x) != self.vals().spine_len(y) {
             return false;
         }
-        let mut args = smallvec::SmallVec::<[(V, V, V); 8]>::new();
+        let mut segments = smallvec::SmallVec::<[_; 2]>::new();
         while x != y {
             match (self.vals().spine(x), self.vals().spine(y)) {
                 (Spine::Empty, Spine::Empty) => break,
-                (Spine::Snoc { prev: f, elim: a }, Spine::Snoc { prev: g, elim: b }) => {
-                    if a != b {
-                        let (Elim::App(u), Elim::App(v)) = (a, b) else {
-                            return false;
-                        };
-                        args.push((f, u, v));
-                    }
+                (Spine::Apps { fun: f, args: a }, Spine::Apps { fun: g, args: b })
+                    if a.len() == b.len() =>
+                {
+                    segments.push((f, a, b));
+                    x = f;
+                    y = g;
+                }
+                (
+                    Spine::Proj {
+                        prev: f,
+                        name: a,
+                        idx: i,
+                    },
+                    Spine::Proj {
+                        prev: g,
+                        name: b,
+                        idx: j,
+                    },
+                ) if a == b && i == j => {
                     x = f;
                     y = g;
                 }
@@ -286,20 +299,26 @@ impl TypeChecker<'_, '_> {
             }
         }
         let mut decided = true;
-        for (f, u, v) in args.into_iter().rev() {
-            if self.argument_fibre(depth, f) == Fibre::Proof {
-                continue;
-            }
-            if speculative && self.tc_cache.probe == Probe::Unlimited {
-                match self.with_probe(Probe::Remaining(Self::PROBE_CAP), |tc| {
-                    tc.unify(depth, u, v)
-                }) {
-                    (_, Probe::Exhausted) => decided = false,
-                    (false, _) => return false,
-                    (true, _) => {}
+        for (f, a, b) in segments.into_iter().rev() {
+            let start = a.start;
+            let mut cursor = None;
+            for (i, j) in a.zip(b) {
+                let u = self.vals().arg(i);
+                let v = self.vals().arg(j);
+                if u == v || self.argument_fibre(depth, f, start..i, &mut cursor) == Fibre::Proof {
+                    continue;
                 }
-            } else if !self.unify(depth, u, v) {
-                return false;
+                if speculative && self.tc_cache.probe == Probe::Unlimited {
+                    match self.with_probe(Probe::Remaining(Self::PROBE_CAP), |tc| {
+                        tc.unify(depth, u, v)
+                    }) {
+                        (_, Probe::Exhausted) => decided = false,
+                        (false, _) => return false,
+                        (true, _) => {}
+                    }
+                } else if !self.unify(depth, u, v) {
+                    return false;
+                }
             }
         }
         decided
@@ -370,7 +389,7 @@ impl TypeChecker<'_, '_> {
             (Value::Lam { body, .. }, _) if self.vals().kind(y) != VT::Lam => {
                 let domain = self.lam_domain(depth, x);
                 let fresh = self.mk_bvar_hc(depth, domain);
-                let lhs = self.apply_closure(depth + 1, body, fresh, None);
+                let lhs = self.apply_closure(depth + 1, body, fresh);
                 let rhs = self.apply(depth + 1, y, fresh);
                 return self.unify(depth + 1, lhs, rhs);
             }
@@ -378,7 +397,7 @@ impl TypeChecker<'_, '_> {
                 let domain = self.lam_domain(depth, y);
                 let fresh = self.mk_bvar_hc(depth, domain);
                 let lhs = self.apply(depth + 1, x, fresh);
-                let rhs = self.apply_closure(depth + 1, body, fresh, None);
+                let rhs = self.apply_closure(depth + 1, body, fresh);
                 return self.unify(depth + 1, lhs, rhs);
             }
             _ => {}
@@ -425,7 +444,7 @@ impl TypeChecker<'_, '_> {
             let d = domain.force(self, depth);
             let proof = self.is_prop_type(depth, d);
             let next = i + 1 < fields;
-            let lhs = if proof && (!next || self.ctx.ignores_binder(body.body)) {
+            let lhs = if proof && (!next || self.ignores_argument(body)) {
                 self.placeholder()
             } else {
                 left(self, i)
@@ -437,8 +456,7 @@ impl TypeChecker<'_, '_> {
                 }
             }
             if next {
-                let env = self.env_extend(body.env, lhs);
-                ty = self.instantiate(depth, body, env, Some(domain));
+                ty = self.instantiate(depth, body, lhs);
             }
         }
         true
@@ -498,9 +516,7 @@ impl TypeChecker<'_, '_> {
                 ..
             } => {
                 if Some(name) == self.ctx.export_file.name_cache.nat_succ
-                    && let Spine::Snoc { prev, elim, .. } = self.vals().spine(spine)
-                    && self.vals().is_head(prev)
-                    && let Elim::App(a) = elim
+                    && let Some(&[a]) = self.vals().arguments(spine)
                 {
                     return Some(a);
                 }
@@ -525,7 +541,7 @@ impl TypeChecker<'_, '_> {
             Value::Pi { domain, body, .. } => {
                 let l_dom = self.level_of_type(depth, domain)?;
                 let fresh = self.mk_bvar_hc(depth, domain);
-                let cod = self.apply_closure(depth + 1, body, fresh, Some(domain));
+                let cod = self.apply_codomain(depth + 1, body, fresh);
                 let cod_f = self.force_all(depth + 1, cod);
                 let l_cod = self.level_of_type(depth + 1, cod_f)?;
                 Some(self.ctx.imax(l_dom, l_cod))

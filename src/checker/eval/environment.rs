@@ -3,15 +3,14 @@
 
 use crate::checker::cache::memo;
 use crate::checker::tc::TypeChecker;
-use crate::checker::value::{
-    C, Closure, ConstKind, E, EMPTY_ENV, EnvView, FAR, LsubId, NEAR, RigidHead, V,
-};
+use crate::checker::value::{C, ConstKind, E, EMPTY_ENV, EnvView, FAR, LsubId, NEAR, RigidHead, V};
 use crate::term::hash::GOLDEN;
 use crate::term::id::{BigId, ExprId, LevelId, LevelsId, NameId, StrId};
 
 impl TypeChecker<'_, '_> {
     #[inline]
     pub(crate) fn mk_bvar_hc(&mut self, level: u32, ty: V) -> V {
+        assert!(level < 1 << 31, "binder depth exceeds 31 bits");
         self.tc_cache
             .vals
             .mk_head(RigidHead::BVar(level, ty), false)
@@ -72,18 +71,32 @@ impl TypeChecker<'_, '_> {
     }
 
     #[inline(always)]
-    pub(crate) fn cache_env(&mut self, env: E, mask: u64) -> (u32, E) {
-        if mask < FAR
-            && mask.is_power_of_two()
-            && self.vals().env_lsub(env).is_none()
-            && let Some(v) = self
-                .vals()
-                .env_lookup(env, u16::try_from(mask.trailing_zeros()).unwrap())
-        {
-            return (v.raw() | (1 << 31), env);
+    pub(super) fn cache_env(&mut self, env: E, mask: u64) -> u32 {
+        if mask == 0 {
+            return self.vals().env_lsub(env).map_or(0, |ls| ls.raw() + 1);
         }
-        let pruned = self.prune_env(env, mask);
-        (pruned.raw(), pruned)
+        let offset = mask.trailing_zeros();
+        if mask < FAR && mask.is_power_of_two() {
+            let Some(v) = self.vals().env_lookup(env, u16::try_from(offset).unwrap()) else {
+                return self.lsub_base(self.vals().env_lsub(env)).raw();
+            };
+            let Some(ls) = self.vals().env_lsub(env) else {
+                return v.raw() | (1 << 31);
+            };
+            let base = self.lsub_base(Some(ls));
+            return self.env_extend(base, v).raw();
+        }
+        if matches!(self.vals().env_view(env), EnvView::Framed { .. }) {
+            return self.prune_env(env, mask).raw() | (1 << 31);
+        }
+        let mut outer = env;
+        for _ in 0..offset {
+            let Some((_, parent)) = self.vals().env_cons(outer) else {
+                return self.prune_env(env, mask).raw() | (1 << 31);
+            };
+            outer = parent;
+        }
+        outer.raw()
     }
 
     #[inline(always)]
@@ -118,20 +131,27 @@ impl TypeChecker<'_, '_> {
         }
         let skipped = (mask & ((1u64 << dropped) - 1)).count_ones() as usize;
         let kept = start + skipped;
+        Some(self.frame(near, kept, cut - dropped, rest, lsub).0)
+    }
+
+    pub(super) fn frame(
+        &mut self,
+        near: u64,
+        start: usize,
+        cut: u32,
+        rest: Option<E>,
+        lsub: Option<LsubId>,
+    ) -> (E, bool) {
         let vals = self.vals();
-        let slots_hash = (kept..kept + near.count_ones() as usize).fold(
+        let slots_hash = (start..start + near.count_ones() as usize).fold(
             lsub.map_or(0, |l| u64::from(l.raw())),
             |h, i| {
                 h.wrapping_mul(GOLDEN)
                     .wrapping_add(u64::from(vals.env_slot(i).raw()))
             },
         );
-        Some(
-            self.tc_cache
-                .vals
-                .intern_frame(slots_hash, near, kept, cut - dropped, rest, lsub)
-                .0,
-        )
+        self.vals_mut()
+            .intern_frame(slots_hash, near, start, cut, rest, lsub)
     }
 
     #[inline(never)]
@@ -226,26 +246,6 @@ impl TypeChecker<'_, '_> {
         }
         self.tc_cache.prune_dm[slot] = (mask, e, r);
         r
-    }
-
-    #[inline(always)]
-    pub(crate) fn key_env(&mut self, env: E, e: ExprId) -> E {
-        let mask = self.ctx.mask(e);
-        self.prune_env(env, mask)
-    }
-
-    #[inline]
-    pub(crate) fn mk_lam_hc(&mut self, binder_type: ExprId, body: Closure) -> V {
-        self.tc_cache
-            .vals
-            .mk_lam(binder_type, body, self.ctx.loose(body.body))
-    }
-
-    #[inline]
-    pub(crate) fn mk_pi_hc(&mut self, domain: V, body: Closure) -> V {
-        self.tc_cache
-            .vals
-            .mk_pi(domain, body, self.ctx.loose(body.body))
     }
 }
 

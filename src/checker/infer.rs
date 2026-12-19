@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::checker::env::Declar;
-use crate::checker::eval::Projection;
+use crate::checker::eval::{Projection, Substitution};
 use crate::checker::tc::{InferFlag, TypeChecker};
 use crate::checker::value::{
-    C, Closure, ConstKind, E, EMPTY_CTX, EMPTY_ENV, RigidHead, Type, V, Value,
+    C, Codomain, ConstKind, E, EMPTY_CTX, EMPTY_ENV, RigidHead, Type, V, Value,
 };
 use crate::outcome::{ensure, reject};
 use crate::term::expr::{Expr, StoredExpr};
@@ -132,8 +132,8 @@ impl TypeChecker<'_, '_> {
             App { .. } | Lambda { .. } | Pi { .. } | Let { .. } | Proj { .. } => {}
         }
 
-        let (key_env, env) = self.cache_env(env, node.mask);
-        let key = (key_env, e);
+        let env = self.prune_env(env, node.mask);
+        let key = (env, e);
         let scope = self.uparam_scope();
         if let Some(cached) = self.tc_cache.type_cache.get(&key)
             && (flag == InferOnly || cached.checked_under == scope)
@@ -159,13 +159,12 @@ impl TypeChecker<'_, '_> {
                 let dom = self.eval(depth, env, binder_type);
                 if flag == Check {
                     self.infer_sort_of_v(flag, depth, env, ctx, binder_type);
-                    let fresh = self.mk_bvar_hc(depth, dom);
-                    let env2 = self.env_extend(env, fresh);
-                    let ctx2 = self.ctx_extend(ctx, dom);
-                    self.infer_value(flag, depth + 1, env2, ctx2, body);
                 }
-                let clo = Closure::mk_infer(self.key_env(env, e), ctx, body);
-                self.mk_pi_hc(dom, clo)
+                let local = self.vals_mut().fresh_local(dom);
+                let env = self.env_extend(env, local);
+                let ctx = self.ctx_extend(ctx, dom);
+                let ty = self.infer_value(flag, depth + 1, env, ctx, body);
+                self.vals_mut().abstract_pi(local, ty)
             }
             Pi { binder_type, body } => {
                 let l1 = self.infer_sort_of_v(flag, depth, env, ctx, binder_type);
@@ -227,17 +226,45 @@ impl TypeChecker<'_, '_> {
 
     #[inline(never)]
     fn infer_app_v(&mut self, flag: InferFlag, depth: u32, env: E, ctx: C, e: ExprId) -> V {
-        let (head, rev_args) = self.ctx.peel_apps(e);
+        let (head, rev_args) = self.ctx.peel_apps(e, self.ctx.mask(e) != 0);
         let mut ty = Type::Known(self.infer_value(flag, depth, env, ctx, head));
-        for &arg in rev_args.iter().rev() {
+        let mut args = rev_args.iter().rev();
+        while let Some(&arg) = args.next() {
             let (domain, body) = ty.binder(self, depth);
             let arg_ty = if flag == Check {
                 self.check_value(depth, env, ctx, arg, domain)
             } else {
                 None
             };
-            let env = self.bind_argument(depth, body.env, body.body, env, arg, arg_ty);
-            ty = self.instantiate(depth, body, env, Some(domain));
+            ty = match body {
+                Codomain::Eval(clo) => {
+                    let env = self.bind_argument(depth, clo.env, clo.body, env, arg, arg_ty);
+                    Type::Delayed(env, clo.body)
+                }
+                Codomain::Abstract { local, ty } if ty < local => Type::Known(ty),
+                Codomain::Abstract { local, mut ty } => {
+                    let arg = self.eval_typed(depth, env, arg, arg_ty);
+                    let mut subst = Substitution::new(local, arg);
+                    while let Value::Pi {
+                        domain,
+                        body: Codomain::Abstract { local, ty: body },
+                    } = self.val(ty)
+                        && let Some(&arg) = args.next()
+                    {
+                        let actual = if flag == Check {
+                            let domain = self.replace(depth, domain, &mut subst);
+                            self.check_value(depth, env, ctx, arg, Type::Known(domain))
+                        } else {
+                            None
+                        };
+                        if body >= local {
+                            subst.bind(local, self.eval_typed(depth, env, arg, actual));
+                        }
+                        ty = body;
+                    }
+                    Type::Known(self.replace(depth, ty, &mut subst))
+                }
+            };
         }
         ty.force(self, depth)
     }
@@ -256,9 +283,8 @@ impl TypeChecker<'_, '_> {
             let (domain, codomain) = expected.binder(self, depth);
             let fresh;
             (env, ctx, fresh) = self.check_binder(depth, env, ctx, binder_type, domain);
-            let cod_env = self.env_extend(codomain.env, fresh);
             depth += 1;
-            expected = self.instantiate(depth, codomain, cod_env, Some(domain));
+            expected = self.instantiate(depth, codomain, fresh);
             e = body;
             node = *self.ctx.stored(e);
         }

@@ -18,11 +18,11 @@ impl TypeChecker<'_, '_> {
             let inner = self.inst_params_at(original, n, depth);
             return self.ctx.foldl_apps(inner, args[n..].iter().copied());
         }
-        let expr = self
-            .ctx
-            .ex(e)
-            .map_children(|child, binders| self.restore_replace(st, child, depth + binders));
-        self.ctx.rebuild_expr(e, expr)
+        e.map_children(
+            self,
+            |tc| &mut tc.ctx,
+            |tc, child, binders| tc.restore_replace(st, child, depth + binders),
+        )
     }
 
     fn restore_e(&mut self, st: &InductiveCheckState, e: ExprId) -> ExprId {

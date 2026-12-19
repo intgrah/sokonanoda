@@ -139,7 +139,7 @@ impl std::fmt::Debug for DebugPrinter<'_, '_, ExprId> {
                 self.ctx.debug_print(name),
                 self.ctx.debug_print(levels)
             ),
-            App { fun, arg } => write!(
+            App { fun, arg, .. } => write!(
                 f,
                 "({:?} {:?})",
                 self.ctx.debug_print(fun),

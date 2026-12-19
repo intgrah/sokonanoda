@@ -40,7 +40,7 @@ impl OpenTelescope {
             return false;
         };
         let fresh = tc.mk_bvar_hc(depth, domain);
-        self.result = tc.apply_closure(depth + 1, body, fresh, Some(domain));
+        self.result = tc.apply_codomain(depth + 1, body, fresh);
         self.domains.push(domain);
         true
     }

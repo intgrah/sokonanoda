@@ -3,7 +3,7 @@
 
 use crate::checker::cache::memo;
 use crate::checker::tc::TypeChecker;
-use crate::checker::value::{EMPTY_ENV, Elim, RigidHead, Spine, V, Value};
+use crate::checker::value::{EMPTY_ENV, RigidHead, Spine, V, Value};
 use crate::term::id::ExprId;
 
 impl TypeChecker<'_, '_> {
@@ -12,15 +12,17 @@ impl TypeChecker<'_, '_> {
             self.tc_cache.quote_cache,
             (v, depth),
             match self.vals().spine(v) {
-                Spine::Snoc { prev, elim } => {
-                    let prefix = self.quote(depth, prev);
-                    match elim {
-                        Elim::App(a) => {
-                            let a = self.quote(depth, a);
-                            self.ctx.mk_app(prefix, a)
-                        }
-                        Elim::Proj(ty_name, idx) => self.ctx.mk_proj(ty_name, idx, prefix),
+                Spine::Apps { fun, args } => {
+                    let mut e = self.quote(depth, fun);
+                    for i in args {
+                        let a = self.quote(depth, self.vals().arg(i));
+                        e = self.ctx.mk_app(e, a);
                     }
+                    e
+                }
+                Spine::Proj { prev, name, idx } => {
+                    let prefix = self.quote(depth, prev);
+                    self.ctx.mk_proj(name, idx, prefix)
                 }
                 Spine::Empty => match self.val(v) {
                     Value::Proof { .. } => {
@@ -41,14 +43,14 @@ impl TypeChecker<'_, '_> {
                     Value::Lam { body, .. } => {
                         let dom = self.lam_domain(depth, v);
                         let fresh = self.mk_bvar_hc(depth, dom);
-                        let body = self.apply_closure(depth + 1, body, fresh, None);
+                        let body = self.apply_closure(depth + 1, body, fresh);
                         let dom_e = self.quote(depth, dom);
                         let body_e = self.quote(depth + 1, body);
                         self.ctx.mk_lambda(dom_e, body_e)
                     }
                     Value::Pi { domain, body, .. } => {
                         let fresh = self.mk_bvar_hc(depth, domain);
-                        let body = self.apply_closure(depth + 1, body, fresh, Some(domain));
+                        let body = self.apply_codomain(depth + 1, body, fresh);
                         let dom_e = self.quote(depth, domain);
                         let body_e = self.quote(depth + 1, body);
                         self.ctx.mk_pi(dom_e, body_e)

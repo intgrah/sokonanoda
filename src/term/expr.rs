@@ -49,6 +49,8 @@ pub enum Expr {
     App {
         fun: ExprId,
         arg: ExprId,
+        head: ExprId,
+        right_depth: u16,
     },
     Pi {
         binder_type: ExprId,
@@ -66,50 +68,59 @@ pub enum Expr {
     },
 }
 
-impl Expr {
+impl ExprId {
     #[inline]
-    pub(crate) fn map_children(self, mut f: impl FnMut(ExprId, u16) -> ExprId) -> Self {
-        match self {
-            App { fun, arg } => App {
-                fun: f(fun, 0),
-                arg: f(arg, 0),
-            },
-            Pi { binder_type, body } => Pi {
-                binder_type: f(binder_type, 0),
-                body: f(body, 1),
-            },
-            Lambda { binder_type, body } => Lambda {
-                binder_type: f(binder_type, 0),
-                body: f(body, 1),
-            },
+    pub(crate) fn map_children<'a, T>(
+        self,
+        state: &mut T,
+        ctx: impl Fn(&mut T) -> &mut TcCtx<'a>,
+        mut f: impl FnMut(&mut T, ExprId, u16) -> ExprId,
+    ) -> Self {
+        match ctx(state).ex(self) {
+            App { fun, arg, .. } => {
+                let fun = f(state, fun, 0);
+                let arg = f(state, arg, 0);
+                ctx(state).mk_app(fun, arg)
+            }
+            Pi { binder_type, body } => {
+                let ty = f(state, binder_type, 0);
+                let body = f(state, body, 1);
+                ctx(state).mk_pi(ty, body)
+            }
+            Lambda { binder_type, body } => {
+                let ty = f(state, binder_type, 0);
+                let body = f(state, body, 1);
+                ctx(state).mk_lambda(ty, body)
+            }
             Let {
                 binder_type,
                 val,
                 body,
                 nondep,
-            } => Let {
-                binder_type: f(binder_type, 0),
-                val: f(val, 0),
-                body: f(body, 1),
-                nondep,
-            },
+            } => {
+                let ty = f(state, binder_type, 0);
+                let val = f(state, val, 0);
+                let body = f(state, body, 1);
+                ctx(state).mk_let(ty, val, body, nondep)
+            }
             Proj {
                 ty_name,
                 idx,
                 structure,
-            } => Proj {
-                ty_name,
-                idx,
-                structure: f(structure, 0),
-            },
+            } => {
+                let structure = f(state, structure, 0);
+                ctx(state).mk_proj(ty_name, idx, structure)
+            }
             Var { .. } | Sort { .. } | Const { .. } | StringLit { .. } | NatLit { .. } => self,
         }
     }
+}
 
+impl Expr {
     #[inline]
     pub(crate) fn any_child(self, mut f: impl FnMut(ExprId, u16) -> bool) -> bool {
         match self {
-            App { fun, arg } => f(fun, 0) || f(arg, 0),
+            App { fun, arg, .. } => f(fun, 0) || f(arg, 0),
             Pi { binder_type, body } | Lambda { binder_type, body } => {
                 f(binder_type, 0) || f(body, 1)
             }
@@ -232,8 +243,21 @@ impl ExprNode {
 
     #[inline]
     pub(crate) fn app(fun: ExprId, f: &Self, arg: ExprId, a: &Self) -> Self {
+        let head = match f.expr {
+            App { head, .. } => head,
+            _ => fun,
+        };
+        let right_depth = match a.expr {
+            App { right_depth, .. } => right_depth.saturating_add(1),
+            _ => 1,
+        };
         Self {
-            expr: App { fun, arg },
+            expr: App {
+                fun,
+                arg,
+                head,
+                right_depth,
+            },
             loose: f.loose.max(a.loose),
             mask: f.mask | a.mask,
         }
@@ -295,36 +319,12 @@ impl ExprNode {
 
 impl TcCtx<'_> {
     #[inline]
-    pub(crate) fn rebuild_expr(&mut self, original: ExprId, expr: Expr) -> ExprId {
-        match expr {
-            App { fun, arg } => self.mk_app(fun, arg),
-            Pi { binder_type, body } => self.mk_pi(binder_type, body),
-            Lambda { binder_type, body } => self.mk_lambda(binder_type, body),
-            Let {
-                binder_type,
-                val,
-                body,
-                nondep,
-            } => self.mk_let(binder_type, val, body, nondep),
-            Proj {
-                ty_name,
-                idx,
-                structure,
-            } => self.mk_proj(ty_name, idx, structure),
-            Var { .. } | Sort { .. } | Const { .. } | StringLit { .. } | NatLit { .. } => original,
-        }
-    }
-
-    #[inline]
     fn map_expr_children(
         &mut self,
         e: ExprId,
-        mut f: impl FnMut(&mut Self, ExprId, u16) -> ExprId,
+        f: impl FnMut(&mut Self, ExprId, u16) -> ExprId,
     ) -> ExprId {
-        let expr = self
-            .ex(e)
-            .map_children(|child, binders| f(self, child, binders));
-        self.rebuild_expr(e, expr)
+        e.map_children(self, |ctx| ctx, f)
     }
 
     pub(crate) fn lift(&mut self, e: ExprId, cutoff: u16, amount: u16) -> ExprId {
@@ -492,17 +492,17 @@ impl TcCtx<'_> {
     }
 
     /// From `f a_0 .. a_N`, return `f`
-    pub fn unfold_apps_fun(&self, mut e: ExprId) -> ExprId {
-        while let App { fun, .. } = self.ex(e) {
-            e = fun;
+    pub fn unfold_apps_fun(&self, e: ExprId) -> ExprId {
+        match self.ex(e) {
+            App { head, .. } => head,
+            _ => e,
         }
-        e
     }
 
     /// From `f a_0 .. a_N`, return `(f, [a_0, ..a_N])`
     pub fn unfold_apps(&self, mut e: ExprId) -> (ExprId, Vec<ExprId>) {
         let mut args = Vec::new();
-        while let App { fun, arg } = self.ex(e) {
+        while let App { fun, arg, .. } = self.ex(e) {
             e = fun;
             args.push(arg);
         }
@@ -519,10 +519,9 @@ impl TcCtx<'_> {
         }
     }
 
-    pub(crate) fn peel_apps(&self, mut e: ExprId) -> (ExprId, SpineArgs) {
-        let stop_at_closed = self.mask(e) != 0;
+    pub(crate) fn peel_apps(&self, mut e: ExprId, stop_at_closed: bool) -> (ExprId, SpineArgs) {
         let mut args = SpineArgs::new();
-        while let App { fun, arg } = self.ex(e) {
+        while let App { fun, arg, .. } = self.ex(e) {
             args.push(arg);
             e = fun;
             if stop_at_closed && self.mask(e) == 0 {

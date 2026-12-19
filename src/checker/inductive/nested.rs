@@ -173,10 +173,11 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         let r = if let Some(eprime) = self.replace_if_nested(e, st, offset) {
             eprime
         } else {
-            let expr = self.ctx.ex(e).map_children(|child, binders| {
-                self.replace_all_nested(child, st, offset + binders, replaced)
-            });
-            self.ctx.rebuild_expr(e, expr)
+            e.map_children(
+                self,
+                |tc| &mut tc.ctx,
+                |tc, child, binders| tc.replace_all_nested(child, st, offset + binders, replaced),
+            )
         };
         replaced.insert(key, r);
         r

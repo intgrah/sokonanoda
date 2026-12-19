@@ -5,16 +5,18 @@ use crate::checker::cache::memo;
 use crate::checker::env::Declar;
 use crate::checker::tc::TypeChecker;
 use crate::checker::value::{
-    AppEntry, Closure, ConstKind, E, EMPTY_ENV, Elim, Fibre, RigidHead, S, Spine, Type, V, VT,
-    Value,
+    Closure, Codomain, ConstKind, E, Fibre, RigidHead, Spine, Type, V, VT, Value,
 };
 use crate::outcome::{ensure, reject};
-use crate::term::expr::{Expr, NEAR_VARS, SPINE, SpineArgs, StoredExpr, var_mask};
+use crate::term::expr::{Expr, NEAR_VARS, SPINE, SpineArgs, under_binder, var_mask};
 use crate::term::id::{ExprId, LevelId, LevelsId, NameId, ZERO};
 
 mod environment;
 mod reduction;
+mod substitution;
 mod whnf_cache;
+
+pub(super) use substitution::Substitution;
 
 pub(super) enum Projection {
     Expr(E, ExprId),
@@ -31,12 +33,12 @@ impl Type {
     }
 
     #[inline]
-    pub(super) fn binder(self, tc: &mut TypeChecker<'_, '_>, depth: u32) -> (Self, Closure) {
+    pub(super) fn binder(self, tc: &mut TypeChecker<'_, '_>, depth: u32) -> (Self, Codomain) {
         if let Self::Delayed(env, e) = self
             && let Expr::Pi { binder_type, body } = tc.ctx.ex(e)
         {
             let domain = Self::Delayed(env, binder_type);
-            return (domain, Closure::mk_eval(env, body));
+            return (domain, Codomain::Eval(Closure { env, body }));
         }
         let ty = self.force(tc, depth);
         let (domain, body) = tc.pi(depth, ty);
@@ -50,50 +52,35 @@ impl TypeChecker<'_, '_> {
         self.eval_typed(depth, env, e, None)
     }
 
-    #[inline(always)]
-    fn eval_typed(&mut self, depth: u32, env: E, e: ExprId, ty: Option<V>) -> V {
+    #[inline]
+    pub(super) fn eval_typed(&mut self, depth: u32, env: E, e: ExprId, ty: Option<V>) -> V {
         let node = *self.ctx.stored(e);
-        if let Expr::Var { dbj_idx } = node.expr {
-            return self
-                .vals()
-                .env_lookup(env, dbj_idx)
-                .expect("eval: loose bvar");
+        match node.expr {
+            Expr::Var { dbj_idx } => {
+                return self
+                    .vals()
+                    .env_lookup(env, dbj_idx)
+                    .expect("eval: loose bvar");
+            }
+            Expr::Const { name, levels } => {
+                return self.eval_const(env, e, name, levels);
+            }
+            Expr::Lambda { binder_type, body } => {
+                let env = self.prune_env(env, node.mask);
+                return self.vals_mut().mk_lam(binder_type, Closure { env, body });
+            }
+            Expr::App { .. } | Expr::Let { .. } | Expr::Proj { .. }
+                if let Some(domain) = ty
+                    && self.fibre(depth, domain) == Some(Fibre::Proof) =>
+            {
+                let env = self.prune_env(env, node.mask);
+                return self.vals_mut().mk_proof(domain, env, e);
+            }
+            _ => {}
         }
-        if let Some(domain) = ty
-            && matches!(
-                node.expr,
-                Expr::App { .. } | Expr::Let { .. } | Expr::Proj { .. }
-            )
-            && self.fibre(depth, domain) == Some(Fibre::Proof)
-        {
-            let env = self.prune_env(env, node.mask);
-            let loose = self.ctx.loose(e);
-            return self.vals_mut().mk_proof(domain, env, e, loose);
-        }
-        self.eval_nonvar(depth, env, e, node, ty)
-    }
-
-    fn eval_nonvar(&mut self, depth: u32, env: E, e: ExprId, node: StoredExpr, ty: Option<V>) -> V {
-        if node.mask == 0 {
-            return match self.vals().env_lsub(env) {
-                None => memo!(
-                    self.tc_cache.closed_eval_cache,
-                    e,
-                    self.eval_no_cache(depth, EMPTY_ENV, e, node.expr, ty)
-                ),
-                Some(ls) => memo!(self.tc_cache.closed_lsub_eval_cache, (e, ls), {
-                    let base = self.lsub_base(Some(ls));
-                    self.eval_no_cache(depth, base, e, node.expr, ty)
-                }),
-            };
-        }
-        if let Expr::Lambda { binder_type, body } = node.expr {
-            let ce = self.prune_env(env, node.mask);
-            return self.mk_lam_hc(binder_type, Closure::mk_eval(ce, body));
-        }
-        let (key, env) = self.cache_env(env, node.mask);
+        let key = self.cache_env(env, node.mask);
         memo!(
-            self.tc_cache.open_eval_cache,
+            self.tc_cache.eval_cache,
             (key, e),
             self.eval_no_cache(depth, env, e, node.expr, ty)
         )
@@ -115,9 +102,10 @@ impl TypeChecker<'_, '_> {
         v
     }
 
+    #[inline(never)]
     fn eval_no_cache(&mut self, depth: u32, env: E, e: ExprId, first: Expr, ty: Option<V>) -> V {
         match first {
-            Expr::Var { .. } => unreachable!(),
+            Expr::Var { .. } | Expr::Const { .. } | Expr::Lambda { .. } => unreachable!(),
             Expr::Sort { level } => {
                 let level = match self.vals().env_lsub(env) {
                     Some(ls) => {
@@ -129,25 +117,17 @@ impl TypeChecker<'_, '_> {
                 let level = self.ctx.simplify(level);
                 self.mk_sort_hc(level)
             }
-            Expr::Const { name, levels } => {
-                let levels = match self.vals().env_lsub(env) {
-                    Some(ls) => {
-                        let ls = self.vals().lsub(ls);
-                        self.ctx.subst_levels(levels, ls.ks, ls.vs)
-                    }
-                    None => levels,
-                };
-                self.eval_const(name, levels)
-            }
-            Expr::App { fun, arg } => self.eval_app(depth, env, e, fun, arg, ty),
-            Expr::Lambda { binder_type, body } => {
-                let ce = self.key_env(env, e);
-                self.mk_lam_hc(binder_type, Closure::mk_eval(ce, body))
-            }
+            Expr::App {
+                fun,
+                arg,
+                head,
+                right_depth,
+            } => self.eval_app(depth, env, e, fun, arg, head, right_depth, ty),
             Expr::Pi { binder_type, body } => {
                 let dom = self.eval(depth, env, binder_type);
-                let ce = self.key_env(env, e);
-                self.mk_pi_hc(dom, Closure::mk_eval(ce, body))
+                let mask = under_binder(self.ctx.mask(body), self.ctx.loose(body));
+                let ce = self.prune_env(env, mask);
+                self.vals_mut().mk_pi(dom, Closure { env: ce, body })
             }
             Expr::Let { .. } => {
                 let mut env = env;
@@ -178,40 +158,65 @@ impl TypeChecker<'_, '_> {
         e: ExprId,
         fun: ExprId,
         arg: ExprId,
+        head: ExprId,
+        right_depth: u16,
         ty: Option<V>,
     ) -> V {
-        let mut count = 1;
-        let mut same_function = true;
-        let mut leaf = arg;
-        while let Expr::App { fun: inner, arg } = self.ctx.ex(leaf) {
-            count += 1;
-            same_function &= inner == fun;
-            leaf = arg;
-        }
-        if same_function && count > 1 {
-            let value = self.eval(depth, env, leaf);
-            let f = self.eval(depth, env, fun);
-            return self.apply_repeated(depth, f, count, value);
-        }
-        if count > SPINE {
+        if usize::from(right_depth) > SPINE {
             let mut functions = SpineArgs::new();
             let mut cursor = e;
-            while let Expr::App { fun, arg } = self.ctx.ex(cursor) {
+            while let Expr::App { fun, arg, .. } = self.ctx.ex(cursor) {
                 functions.push(fun);
                 cursor = arg;
             }
-            let mut value = self.eval(depth, env, leaf);
+            let mut value = self.eval(depth, env, cursor);
             for run in functions.chunk_by(|a, b| a == b).rev() {
                 let f = self.eval(depth, env, run[0]);
                 value = self.apply_repeated(depth, f, run.len(), value);
             }
             return value;
         }
-        let (head, args) = self.ctx.peel_apps(e);
         let f = self.eval(depth, env, head);
-        let v = self.eval_spine(depth, env, f, &args);
+        if !self.vals().is_inert_neutral(f) {
+            let (_, args) = self.ctx.peel_apps(e, false);
+            return self.eval_spine(depth, env, f, &args);
+        }
+        let last = self.eval(depth, env, arg);
+        let mut rest;
+        let args = if fun == head {
+            std::slice::from_ref(&last)
+        } else {
+            rest = smallvec::SmallVec::<[V; SPINE]>::new();
+            rest.push(last);
+            let mut cursor = fun;
+            while let Expr::App { fun, arg, .. } = self.ctx.ex(cursor) {
+                rest.push(self.eval(depth, env, arg));
+                cursor = fun;
+            }
+            rest.reverse();
+            rest.as_slice()
+        };
+        if let Value::Rigid {
+            head: RigidHead::Const(ConstKind::Recursor, name, levels),
+            spine,
+        } = self.val(f)
+            && self.vals().is_head(spine)
+            && let Some(rec) = self.env.get_recursor(name)
+            && let Some(&major) = args.get(rec.major_idx())
+            && matches!(
+                self.val(major),
+                Value::Rigid {
+                    head: RigidHead::Const(ConstKind::Ctor, ..),
+                    ..
+                } | Value::NatLit { .. }
+                    | Value::StrLit { .. }
+            )
+            && let Some(r) = self.fire_recursor(depth, rec, levels, args, major)
+        {
+            return r;
+        }
+        let v = self.vals_mut().apply_args(f, args);
         if let Some(ty) = ty
-            && self.vals().is_inert_neutral(f)
             && self.vals().kind(f) != VT::Const(ConstKind::Recursor)
             && self.vals().ty(v).is_none()
         {
@@ -223,7 +228,7 @@ impl TypeChecker<'_, '_> {
     fn apply_repeated(&mut self, depth: u32, f: V, count: usize, mut value: V) -> V {
         if self.vals().is_inert_neutral(f) {
             for _ in 0..count {
-                value = self.neutral_app(f, value);
+                value = self.vals_mut().apply_args(f, &[value]);
             }
         } else {
             for _ in 0..count {
@@ -243,15 +248,21 @@ impl TypeChecker<'_, '_> {
         domain: Option<V>,
     ) -> E {
         let mask = self.ctx.mask(body);
-        if mask == 0 {
-            return body_env;
-        }
-        let value = if mask & 1 == 0 {
-            self.placeholder()
+        let parent = if mask <= 1 {
+            let base = self.lsub_base(self.vals().env_lsub(body_env));
+            if mask == 0 {
+                return base;
+            }
+            base
         } else {
-            self.eval_typed(depth, arg_env, arg, domain)
+            body_env
         };
-        self.env_extend(body_env, value)
+        if mask & 1 == 0 {
+            let ignored = self.placeholder();
+            return self.env_extend(parent, ignored);
+        }
+        let value = self.eval_typed(depth, arg_env, arg, domain);
+        self.env_extend(parent, value)
     }
 
     pub(crate) fn placeholder(&mut self) -> V {
@@ -263,42 +274,15 @@ impl TypeChecker<'_, '_> {
         v
     }
 
-    #[inline(always)]
     fn eval_spine(&mut self, depth: u32, env: E, mut f: V, rev_args: &[ExprId]) -> V {
-        if let Value::Rigid {
-            head: RigidHead::Const(ConstKind::Recursor, name, levels),
-            spine,
-        } = self.val(f)
-            && self.vals().is_head(spine)
-            && let Some(rec) = self.env.get_recursor(name)
-        {
-            let mut args = smallvec::SmallVec::<[V; 16]>::with_capacity(rev_args.len());
-            for &a in rev_args.iter().rev() {
-                args.push(self.eval(depth, env, a));
-            }
-            if let Some(&major) = args.get(rec.major_idx())
-                && matches!(
-                    self.val(major),
-                    Value::Rigid {
-                        head: RigidHead::Const(ConstKind::Ctor, ..),
-                        ..
-                    } | Value::NatLit { .. }
-                        | Value::StrLit { .. }
-                )
-                && let Some(r) = self.fire_recursor(depth, rec, levels, &args, major)
-            {
-                return r;
-            }
-            return self.apply_many(depth, f, &args);
-        }
         let mut i = rev_args.len();
         while i > 0 {
-            if self.vals().is_inert_neutral(f) {
+            if self.vals().is_neutral(f) {
+                let mut args = smallvec::SmallVec::<[V; SPINE]>::with_capacity(i);
                 for &arg in rev_args[..i].iter().rev() {
-                    let a = self.eval(depth, env, arg);
-                    f = self.neutral_app(f, a);
+                    args.push(self.eval(depth, env, arg));
                 }
-                return f;
+                return self.apply_many(depth, f, &args);
             }
             if let Value::Lam { body: clo, .. } = self.val(f) {
                 let mut benv = clo.env;
@@ -325,8 +309,20 @@ impl TypeChecker<'_, '_> {
         self.env.get_declar_val(name)
     }
 
-    pub(crate) fn eval_const(&mut self, name: NameId, levels: LevelsId) -> V {
-        memo!(self.tc_cache.const_head_value_cache, (name, levels), {
+    fn eval_const(&mut self, env: E, e: ExprId, name: NameId, levels: LevelsId) -> V {
+        let sub = self
+            .vals()
+            .env_lsub(env)
+            .filter(|_| !self.ctx.levels(levels).is_empty());
+        let key = (e, sub.map_or(0, |ls| ls.raw() + 1));
+        memo!(self.tc_cache.const_head_value_cache, key, {
+            let levels = match sub {
+                Some(ls) => {
+                    let ls = self.vals().lsub(ls);
+                    self.ctx.subst_levels(levels, ls.ks, ls.vs)
+                }
+                None => levels,
+            };
             let kind = match self.env.get_declar(name) {
                 Some(Declar::Definition { .. } | Declar::Theorem { .. }) => None,
                 Some(Declar::Constructor(_)) => Some(ConstKind::Ctor),
@@ -372,43 +368,25 @@ impl TypeChecker<'_, '_> {
         }
     }
 
-    fn neutral_app(&mut self, f: V, a: V) -> V {
-        self.tc_cache.vals.app(f, a)
-    }
-
-    #[inline(always)]
     pub(crate) fn apply(&mut self, depth: u32, f: V, a: V) -> V {
-        match self.vals().find_app(f, a) {
-            AppEntry::Inert(v) => v,
-            entry => self.apply_new(depth, f, a, entry),
-        }
-    }
-
-    #[inline(never)]
-    fn apply_new(&mut self, depth: u32, f: V, a: V, entry: AppEntry) -> V {
         match self.val(f) {
             Value::Proof { .. } => {
                 let fun = self.representative(depth, f);
                 self.apply(depth, fun, a)
             }
-            Value::Lam { body: clo, .. } => {
-                let clo_env = clo.env;
-                let clo_body = clo.body;
-                let env = self.env_extend(clo_env, a);
-                self.eval(depth, env, clo_body)
+            Value::Lam { body, .. } => self.apply_closure(depth, body, a),
+            Value::Rigid {
+                head: RigidHead::Const(ConstKind::Ctor, name, _),
+                ..
+            } if self.nat_extension
+                && Some(name) == self.ctx.export_file.name_cache.nat_succ
+                && self.vals().is_head(f)
+                && let Some(n) = self.value_to_bignum_at(depth, a, false)
+                && let Some(p) = self.ctx.alloc_bignum(n + 1u8) =>
+            {
+                self.mk_natlit_hc(p)
             }
-            Value::Rigid { head, .. } => {
-                let head_copy = head;
-                if self.nat_extension
-                    && let RigidHead::Const(ConstKind::Ctor, name, _) = head_copy
-                    && Some(name) == self.ctx.export_file.name_cache.nat_succ
-                {
-                    let new_spine = self.vals_mut().app_at(f, a, entry);
-                    return self.try_fire_rigid(depth, head_copy, new_spine);
-                }
-                self.vals_mut().app_at(f, a, entry)
-            }
-            Value::Unfold { .. } => self.vals_mut().app_at(f, a, entry),
+            Value::Rigid { .. } | Value::Unfold { .. } => self.vals_mut().apply_args(f, &[a]),
             _ => reject!("apply: ill-typed application"),
         }
     }
@@ -419,10 +397,7 @@ impl TypeChecker<'_, '_> {
         while i < args.len() {
             let Value::Lam { body: clo, .. } = self.val(f) else {
                 if self.vals().is_inert_neutral(f) {
-                    for &arg in &args[i..] {
-                        f = self.neutral_app(f, arg);
-                    }
-                    return f;
+                    return self.vals_mut().apply_args(f, &args[i..]);
                 }
                 f = self.apply(depth, f, args[i]);
                 i += 1;
@@ -444,64 +419,39 @@ impl TypeChecker<'_, '_> {
         f
     }
 
-    pub(crate) fn apply_closure(
-        &mut self,
-        depth: u32,
-        clo: Closure,
-        v: V,
-        binder_ty: Option<V>,
-    ) -> V {
+    pub(crate) fn apply_closure(&mut self, depth: u32, clo: Closure, v: V) -> V {
         let env = self.env_extend(clo.env, v);
-        self.instantiate(depth, clo, env, binder_ty.map(Type::Known))
-            .force(self, depth)
+        self.eval(depth, env, clo.body)
     }
 
     #[inline]
-    pub(super) fn instantiate(
-        &mut self,
-        depth: u32,
-        body: Closure,
-        env: E,
-        domain: Option<Type>,
-    ) -> Type {
-        let Some(ctx) = body.ctx else {
-            return Type::Delayed(env, body.body);
-        };
-        let d = domain
-            .expect("infer closure without a binder type")
-            .force(self, depth);
-        let ctx = self.ctx_extend(ctx, d);
-        Type::Known(self.infer_value(
-            crate::checker::tc::InferFlag::InferOnly,
-            depth,
-            env,
-            ctx,
-            body.body,
-        ))
-    }
-
-    fn try_fire_rigid(&mut self, depth: u32, head: RigidHead, spine: S) -> V {
-        if self.nat_extension
-            && let RigidHead::Const(ConstKind::Ctor, name, _) = head
-            && Some(name) == self.ctx.export_file.name_cache.nat_succ
-            && let Spine::Snoc { prev, elim, .. } = self.vals().spine(spine)
-            && self.vals().is_head(prev)
-            && let Elim::App(arg) = elim
-            && let Some(n) = self.value_to_bignum_at(depth, arg, false)
-        {
-            let succ_lit = n + 1u8;
-            if let Some(p) = self.ctx.alloc_bignum(succ_lit) {
-                return self.mk_natlit_hc(p);
+    pub(super) fn instantiate(&mut self, depth: u32, body: Codomain, arg: V) -> Type {
+        match body {
+            Codomain::Eval(clo) => Type::Delayed(self.env_extend(clo.env, arg), clo.body),
+            Codomain::Abstract { local, ty } if ty < local => Type::Known(ty),
+            Codomain::Abstract { local, ty } => {
+                let mut subst = Substitution::new(local, arg);
+                Type::Known(self.replace(depth, ty, &mut subst))
             }
         }
-        spine
+    }
+
+    pub(crate) fn apply_codomain(&mut self, depth: u32, body: Codomain, arg: V) -> V {
+        self.instantiate(depth, body, arg).force(self, depth)
+    }
+
+    pub(super) fn ignores_argument(&self, body: Codomain) -> bool {
+        match body {
+            Codomain::Eval(clo) => self.ctx.ignores_binder(clo.body),
+            Codomain::Abstract { local, ty } => ty < local,
+        }
     }
 
     fn codomain_level(&mut self, mut depth: u32, mut ty: V) -> Option<LevelId> {
         while let Value::Pi { domain, body } = self.val(ty) {
             let x = self.mk_bvar_hc(depth, domain);
             depth += 1;
-            ty = self.apply_closure(depth, body, x, Some(domain));
+            ty = self.apply_codomain(depth, body, x);
         }
         self.level_of_type(depth, ty)
     }
@@ -526,29 +476,38 @@ impl TypeChecker<'_, '_> {
             == Fibre::Proof
     }
 
-    pub(super) fn pi(&mut self, depth: u32, ty: V) -> (V, Closure) {
+    pub(super) fn pi(&mut self, depth: u32, ty: V) -> (V, Codomain) {
         let Value::Pi { domain, body } = self.force_all_val(depth, ty) else {
             reject!("expected a pi type")
         };
         (domain, body)
     }
 
-    pub(super) fn argument_fibre(&mut self, depth: u32, f: V) -> Fibre {
+    pub(super) fn argument_fibre(
+        &mut self,
+        depth: u32,
+        f: V,
+        prefix: std::ops::Range<usize>,
+        cursor: &mut Option<(usize, Type)>,
+    ) -> Fibre {
         let key = self
             .vals()
-            .constant_spine(f)
-            .filter(|_| self.ordered_declaration);
+            .constant_head(f)
+            .filter(|_| self.ordered_declaration)
+            .map(|(n, ls)| (n, ls, u32::try_from(prefix.len()).unwrap()));
         if let Some(fibre) = key.and_then(|k| self.tc_cache.binder_fibre.get(&k)) {
             return fibre;
         }
-        let ty = self.lazy_type(depth, f);
+        let first = prefix.is_empty() && self.vals().is_head(f);
+        let ty = self.applied_type(depth, f, prefix.clone(), *cursor);
+        *cursor = Some((prefix.end, ty));
         let (domain, _) = ty.binder(self, depth);
         let ty = domain.force(self, depth);
         let fibre = self
             .fibre(depth, ty)
             .unwrap_or_else(|| reject!("expected a sort"));
         if let Some(key) = key
-            && (self.vals().is_head(f) || matches!(domain, Type::Delayed(..)))
+            && (first || matches!(domain, Type::Delayed(..)))
         {
             self.tc_cache.binder_fibre.insert(key, fibre);
         }
@@ -564,9 +523,8 @@ impl TypeChecker<'_, '_> {
     ) -> Type {
         let mut ty = Type::Known(self.const_head_type(ctor, levels));
         for &arg in params {
-            let (domain, body) = ty.binder(self, depth);
-            let env = self.env_extend(body.env, arg);
-            ty = self.instantiate(depth, body, env, Some(domain));
+            let (_, body) = ty.binder(self, depth);
+            ty = self.instantiate(depth, body, arg);
         }
         ty
     }
@@ -622,10 +580,19 @@ impl TypeChecker<'_, '_> {
         let check_prop = matches!(structure, Projection::Expr(..)) && self.is_prop_type(depth, ty);
         let fields = self.constructor_fields(depth, ctor, levels, &args[..n]);
         let (mut domain, mut body) = fields.binder(self, depth);
-        let mask = self.projection_dependencies(body.body, idx, check_prop);
+        let mask = match body {
+            Codomain::Eval(clo) => self.projection_dependencies(clo.body, idx, check_prop),
+            Codomain::Abstract { .. } => u64::MAX,
+        };
         let mut i = 0;
         loop {
-            if check_prop && (i == idx || self.ctx.has_loose_bvar(body.body, 0)) {
+            if check_prop
+                && (i == idx
+                    || match body {
+                        Codomain::Eval(clo) => self.ctx.has_loose_bvar(clo.body, 0),
+                        Codomain::Abstract { .. } => true,
+                    })
+            {
                 let d = domain.force(self, depth);
                 ensure!(
                     self.is_prop_type(depth, d),
@@ -636,7 +603,7 @@ impl TypeChecker<'_, '_> {
             if i == idx {
                 return domain;
             }
-            let arg = if mask & var_mask(idx - i - 1) != 0 && !self.ctx.ignores_binder(body.body) {
+            let arg = if mask & var_mask(idx - i - 1) != 0 && !self.ignores_argument(body) {
                 let v = match structure {
                     Projection::Value(v) => v,
                     Projection::Expr(env, e) => {
@@ -649,8 +616,7 @@ impl TypeChecker<'_, '_> {
             } else {
                 self.placeholder()
             };
-            let env = self.env_extend(body.env, arg);
-            let fields = self.instantiate(depth, body, env, Some(domain));
+            let fields = self.instantiate(depth, body, arg);
             (domain, body) = fields.binder(self, depth);
             i += 1;
         }
@@ -660,18 +626,37 @@ impl TypeChecker<'_, '_> {
         self.lazy_type(depth, v).force(self, depth)
     }
 
-    fn lazy_type(&mut self, depth: u32, mut v: V) -> Type {
-        let mut pending = smallvec::SmallVec::<[(V, Elim); 8]>::new();
-        let mut ty = loop {
-            if let Some(ty) = self.vals().ty(v) {
-                break ty;
+    fn applied_type(
+        &mut self,
+        depth: u32,
+        f: V,
+        args: std::ops::Range<usize>,
+        cursor: Option<(usize, Type)>,
+    ) -> Type {
+        let (start, mut ty) = cursor.unwrap_or_else(|| (args.start, self.lazy_type(depth, f)));
+        let mut first = start == args.start && self.vals().is_head(f);
+        for i in start..args.end {
+            let (domain, body) = ty.binder(self, depth);
+            ty = self.instantiate(depth, body, self.vals().arg(i));
+            if !first && matches!(domain, Type::Known(_)) {
+                ty = Type::Known(ty.force(self, depth));
             }
-            if let Spine::Snoc { prev, elim } = self.vals().spine(v) {
-                pending.push((v, elim));
-                v = prev;
-                continue;
+            first = false;
+        }
+        ty
+    }
+
+    fn lazy_type(&mut self, depth: u32, v: V) -> Type {
+        if let Some(ty) = self.vals().ty(v) {
+            return ty;
+        }
+        let ty = match self.vals().spine(v) {
+            Spine::Apps { fun, args } => self.applied_type(depth, fun, args, None),
+            Spine::Proj { prev, name, idx } => {
+                let ty = self.neutral_type(depth, prev);
+                self.projection_type(depth, ty, name, idx, Projection::Value(prev))
             }
-            let ty = Type::Known(match self.val(v) {
+            Spine::Empty => Type::Known(match self.val(v) {
                 Value::Rigid {
                     head: RigidHead::BVar(_, ty),
                     ..
@@ -686,30 +671,9 @@ impl TypeChecker<'_, '_> {
                 }
                 Value::Proof { proposition, .. } => proposition,
                 _ => unreachable!(),
-            });
-            self.vals_mut().set_ty(v, ty);
-            break ty;
+            }),
         };
-        for (next, elim) in pending.into_iter().rev() {
-            ty = match elim {
-                Elim::App(arg) => {
-                    let (domain, body) = ty.binder(self, depth);
-                    let env = self.env_extend(body.env, arg);
-                    let result = self.instantiate(depth, body, env, Some(domain));
-                    if self.vals().is_head(v) || matches!(domain, Type::Delayed(..)) {
-                        result
-                    } else {
-                        Type::Known(result.force(self, depth))
-                    }
-                }
-                Elim::Proj(name, idx) => {
-                    let t = ty.force(self, depth);
-                    self.projection_type(depth, t, name, idx, Projection::Value(v))
-                }
-            };
-            self.vals_mut().set_ty(next, ty);
-            v = next;
-        }
+        self.vals_mut().set_ty(v, ty);
         ty
     }
 
