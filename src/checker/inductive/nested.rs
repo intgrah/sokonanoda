@@ -95,7 +95,7 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
         ensure!(
             !params
                 .iter()
-                .any(|&p| self.ctx.has_loose_bvar_below(p, offset)),
+                .any(|&p| self.ctx.has_loose_bvar_in(p, 0..offset)),
             "a nested type may only be applied to the block's parameters"
         );
 

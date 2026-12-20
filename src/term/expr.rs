@@ -622,16 +622,16 @@ impl TcCtx<'_> {
         }
     }
 
-    pub(crate) fn has_loose_bvar_below(&self, e: ExprId, cutoff: u16) -> bool {
-        if cutoff == 0 || self.mask(e) == 0 {
+    pub(crate) fn has_loose_bvar_in(&self, e: ExprId, range: std::ops::Range<u16>) -> bool {
+        if range.is_empty() || self.loose(e) <= range.start {
             return false;
         }
         let expr = self.ex(e);
         match expr {
-            Var { dbj_idx } => dbj_idx < cutoff,
-            _ => {
-                expr.any_child(|child, binders| self.has_loose_bvar_below(child, cutoff + binders))
-            }
+            Var { dbj_idx } => range.contains(&dbj_idx),
+            _ => expr.any_child(|child, binders| {
+                self.has_loose_bvar_in(child, range.start + binders..range.end + binders)
+            }),
         }
     }
 }
