@@ -33,7 +33,7 @@ impl<'x> TypeChecker<'x, '_> {
                 if self
                     .env
                     .get_inductive(ty_name)
-                    .is_some_and(|ind| ind.is_data) =>
+                    .is_some_and(|ind| ind.flags.map_or(ind.is_data, |f| f.has_projections)) =>
             {
                 self.force_all(depth, v)
             }
