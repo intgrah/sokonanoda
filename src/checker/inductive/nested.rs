@@ -143,10 +143,11 @@ impl<'x, 't: 'x> TypeChecker<'x, 't> {
                 let flags = flags.map(|f| {
                     let block = st.flags().unwrap();
                     crate::checker::env::InductiveFlags {
-                        is_impredicative: block.is_impredicative,
-                        has_large_elim: block.has_large_elim,
+                        is_impredicative: block.is_impredicative || f.is_impredicative,
+                        is_k: f.is_k,
+                        has_projections: false,
                         has_eta: false,
-                        ..f
+                        has_large_elim: block.has_large_elim && f.has_large_elim,
                     }
                 });
                 st.all_inductives_incl_specialized.push(IndTyHeader {
