@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Jeremy Chen
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::checker::cache::{Probe, memo};
+use crate::checker::cache::memo;
 use crate::checker::context::ExportFormat;
 use crate::checker::env::RecursorData;
 use crate::checker::nat::{
@@ -157,7 +157,7 @@ impl<'x> TypeChecker<'x, '_> {
             let step = match self.vals().kind(cur) {
                 VT::Proof => ForceStep::Reduced(self.representative(depth, cur)),
                 VT::Unfold => {
-                    let next = self.unfold_value(depth, cur);
+                    let next = self.unfold_value(depth, cur, true);
                     if next == cur {
                         ForceStep::Done
                     } else {
@@ -304,33 +304,12 @@ impl<'x> TypeChecker<'x, '_> {
         Some(cur)
     }
 
-    pub(crate) fn unfold_value(&mut self, depth: u32, v: V) -> V {
-        self.unfold_value_go(depth, v, false, true)
-    }
-
-    pub(crate) fn unfold_value_demand(&mut self, depth: u32, v: V) -> V {
-        self.unfold_value_go(depth, v, self.tc_cache.probe == Probe::Unlimited, true)
-    }
-
-    pub(crate) fn unfold_value_for_conv(&mut self, depth: u32, v: V, other: V, force: bool) -> V {
+    pub(crate) fn unfold_value_for_conv(&mut self, depth: u32, v: V, other: V) -> V {
         let native = !self.value_has_free_bvar(v) && !self.value_has_free_bvar(other);
-        if native {
-            if force {
-                self.unfold_value_demand(depth, v)
-            } else {
-                self.unfold_value(depth, v)
-            }
-        } else {
-            self.unfold_value_go(
-                depth,
-                v,
-                force && self.tc_cache.probe == Probe::Unlimited,
-                false,
-            )
-        }
+        self.unfold_value(depth, v, native)
     }
 
-    fn unfold_value_go(&mut self, depth: u32, v: V, force: bool, native: bool) -> V {
+    fn unfold_value(&mut self, depth: u32, v: V, native: bool) -> V {
         if let Value::Unfold {
             head,
             spine,
@@ -356,14 +335,13 @@ impl<'x> TypeChecker<'x, '_> {
                     return f;
                 }
             }
-            if arithmetic && let Some(args) = self.vals().spine_apps(spine) {
-                if !symbolic && let Some(r) = self.do_nat_red(depth, head.name, &args) {
-                    self.vals_mut().set_step(v, r);
-                    return r;
-                }
-                if !force && self.nat_red_defer(head.name, &args) {
-                    return v;
-                }
+            if arithmetic
+                && !symbolic
+                && let Some(args) = self.vals().spine_apps(spine)
+                && let Some(r) = self.do_nat_red(depth, head.name, &args)
+            {
+                self.vals_mut().set_step(v, r);
+                return r;
             }
             let head_value = if let Some(hv) = self.vals().step(head_value) {
                 if hv == head_value {

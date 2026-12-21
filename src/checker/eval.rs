@@ -722,20 +722,4 @@ impl TypeChecker<'_, '_> {
         self.vals_mut().set_ty(v, ty);
         ty
     }
-
-    pub(crate) fn nat_red_defer(&self, name: NameId, args: &[V]) -> bool {
-        use crate::term::name::NatRed::{Add, Mul, Pow, Sub};
-        let structural_on_second = matches!(
-            self.ctx.export_file.nat_red(name),
-            Some(Add | Sub | Mul | Pow)
-        );
-        if !structural_on_second || args.len() != 2 {
-            return false;
-        }
-        if let Value::NatLit { lit } = self.val(args[1]) {
-            self.ctx.bignum(lit).bits() > 8
-        } else {
-            false
-        }
-    }
 }

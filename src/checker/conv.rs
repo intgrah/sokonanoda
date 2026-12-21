@@ -348,16 +348,13 @@ impl TypeChecker<'_, '_> {
             Side::Left => (x, y),
             Side::Right => (y, x),
         };
-        let mut next_a = self.unfold_value_for_conv(depth, a, b, false);
+        let next_a = self.unfold_value_for_conv(depth, a, b);
         let mut next_b = b;
         if next_a == a && both {
-            next_b = self.unfold_value_for_conv(depth, b, a, false);
+            next_b = self.unfold_value_for_conv(depth, b, a);
         }
         if next_a == a && next_b == b {
-            next_a = self.unfold_value_for_conv(depth, a, b, true);
-            if next_a == a {
-                return false;
-            }
+            return false;
         }
         match first {
             Side::Left => self.unify(depth, next_a, next_b),
@@ -366,15 +363,10 @@ impl TypeChecker<'_, '_> {
     }
 
     fn unfold_pair(&mut self, depth: u32, t: V, t2: V) -> bool {
-        let v1 = self.unfold_value_for_conv(depth, t, t2, false);
-        let v2 = self.unfold_value_for_conv(depth, t2, t, false);
+        let v1 = self.unfold_value_for_conv(depth, t, t2);
+        let v2 = self.unfold_value_for_conv(depth, t2, t);
         if v1 == t && v2 == t2 {
-            let f1 = self.unfold_value_for_conv(depth, t, t2, true);
-            let f2 = self.unfold_value_for_conv(depth, t2, t, true);
-            if f1 == t && f2 == t2 {
-                return false;
-            }
-            return self.unify(depth, f1, f2);
+            return false;
         }
         self.unify(depth, v1, v2)
     }
