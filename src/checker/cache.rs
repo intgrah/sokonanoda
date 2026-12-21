@@ -15,6 +15,22 @@ pub(crate) enum Probe {
     Exhausted,
 }
 
+impl Probe {
+    pub(crate) fn spend(&mut self) -> bool {
+        match self {
+            Self::Unlimited => true,
+            Self::Remaining(0) | Self::Exhausted => {
+                *self = Self::Exhausted;
+                false
+            }
+            Self::Remaining(n) => {
+                *n -= 1;
+                true
+            }
+        }
+    }
+}
+
 pub(crate) const PRUNE_DM_LEN: usize = 1 << 16;
 pub(crate) const PRUNE_DM_SHIFT: u32 = 64 - 16;
 

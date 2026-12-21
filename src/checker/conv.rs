@@ -82,13 +82,8 @@ impl TypeChecker<'_, '_> {
         if neg_eligible && self.tc_cache.conv_cache_neg.contains(&cache_key) {
             return false;
         }
-        match &mut self.tc_cache.probe {
-            Probe::Unlimited => {}
-            Probe::Remaining(0) | Probe::Exhausted => {
-                self.tc_cache.probe = Probe::Exhausted;
-                return false;
-            }
-            Probe::Remaining(n) => *n -= 1,
+        if !self.tc_cache.probe.spend() {
+            return false;
         }
         let result = self.unify_no_cache(depth, x, y);
         if result {
@@ -108,7 +103,7 @@ impl TypeChecker<'_, '_> {
         if self.unify_direct(depth, t, t2) {
             return true;
         }
-        self.unify_cold(depth, t, t2)
+        self.tc_cache.probe != Probe::Exhausted && self.unify_cold(depth, t, t2)
     }
 
     fn unify_direct(&mut self, depth: u32, t: V, t2: V) -> bool {
@@ -348,8 +343,16 @@ impl TypeChecker<'_, '_> {
             Side::Left => (x, y),
             Side::Right => (y, x),
         };
-        let next_a = self.unfold_value_for_conv(depth, a, b);
-        let mut next_b = b;
+        let mut next_b = if !both && self.vals().has_proj(b) && self.iota_ready(b) {
+            self.iota_or_self(depth, b)
+        } else {
+            b
+        };
+        let next_a = if next_b == b {
+            self.unfold_value_for_conv(depth, a, b)
+        } else {
+            a
+        };
         if next_a == a && both {
             next_b = self.unfold_value_for_conv(depth, b, a);
         }
@@ -372,15 +375,23 @@ impl TypeChecker<'_, '_> {
     }
 
     fn unify_iota(&mut self, depth: u32, t: V, t2: V, heads_match: bool) -> bool {
+        let left = self.iota_ready(t);
+        let right = self.iota_ready(t2);
         if heads_match
-            && !self.iota_ready(t)
-            && !self.iota_ready(t2)
+            && ((!left && !right) || (self.vals().has_proj(t) && self.vals().has_proj(t2)))
             && self.unify_spine(depth, t, t2, true)
         {
             return true;
         }
-        let v1 = self.iota_or_self(depth, t);
-        let v2 = self.iota_or_self(depth, t2);
+        let (v1, v2) = if left == right {
+            (self.iota_or_self(depth, t), self.iota_or_self(depth, t2))
+        } else if left {
+            self.iota_value(depth, t)
+                .map_or_else(|| (t, self.iota_or_self(depth, t2)), |v| (v, t2))
+        } else {
+            self.iota_value(depth, t2)
+                .map_or_else(|| (self.iota_or_self(depth, t), t2), |v| (t, v))
+        };
         let progressed = v1 != t || v2 != t2;
         if progressed {
             return self.unify(depth, v1, v2);

@@ -29,7 +29,8 @@ impl<'x> TypeChecker<'x, '_> {
     pub(crate) fn do_proj(&mut self, depth: u32, ty_name: NameId, idx: u16, v: V) -> V {
         let v = match self.vals().kind(v) {
             VT::Proof => self.representative(depth, v),
-            VT::Unfold | VT::Const(ConstKind::Recursor | ConstKind::Quot)
+            VT::Const(ConstKind::Recursor | ConstKind::Quot) => self.known_whnf(v).unwrap_or(v),
+            VT::Unfold
                 if self
                     .env
                     .get_inductive(ty_name)
@@ -131,12 +132,18 @@ impl<'x> TypeChecker<'x, '_> {
 
     #[inline(always)]
     pub(crate) fn force_all(&mut self, depth: u32, v: V) -> V {
+        self.try_force(depth, v, false)
+            .expect("unlimited reduction")
+    }
+
+    #[inline(always)]
+    fn try_force(&mut self, depth: u32, v: V, speculative: bool) -> Option<V> {
         if let Some(w) = self.known_whnf(v) {
-            return w;
+            return Some(w);
         }
-        let w = self.force_reducible(depth, v);
+        let w = self.force_reducible(depth, v, speculative)?;
         self.vals_mut().set_whnf(v, w);
-        w
+        Some(w)
     }
 
     #[inline(always)]
@@ -146,14 +153,17 @@ impl<'x> TypeChecker<'x, '_> {
     }
 
     #[inline(never)]
-    fn force_reducible(&mut self, depth: u32, v: V) -> V {
+    fn force_reducible(&mut self, depth: u32, v: V, speculative: bool) -> Option<V> {
         if let Some(r) = self.store_lookup(depth, v) {
-            return r;
+            return Some(r);
         }
         let mut cur = v;
         let mut steps = 0u32;
         let mut waiting = smallvec::SmallVec::<[_; 2]>::new();
         let result = 'reduce: loop {
+            if speculative && !self.tc_cache.probe.spend() {
+                return None;
+            }
             let step = match self.vals().kind(cur) {
                 VT::Proof => ForceStep::Reduced(self.representative(depth, cur)),
                 VT::Unfold => {
@@ -192,7 +202,7 @@ impl<'x> TypeChecker<'x, '_> {
             break cur;
         };
         self.note_whnf(depth, v, result, steps);
-        result
+        Some(result)
     }
 
     fn eliminator(&self, v: V) -> Option<Eliminator<'x>> {
@@ -241,7 +251,7 @@ impl<'x> TypeChecker<'x, '_> {
             return ForceStep::Done;
         };
         let Some(args) = self.vals().spine_apps(v) else {
-            let result = self.reduce_projected(depth, v, |tc, f| tc.iota_value(depth, f));
+            let result = self.reduce_projected(depth, v, |tc, f| tc.iota_value_go(depth, f, false));
             self.vals_mut().set_step(v, result.unwrap_or(v));
             return result.map_or(ForceStep::Done, ForceStep::Reduced);
         };
@@ -376,27 +386,37 @@ impl<'x> TypeChecker<'x, '_> {
         v
     }
 
-    pub(crate) fn iota_ready(&self, v: V) -> bool {
+    pub(crate) fn iota_ready(&self, mut v: V) -> bool {
         let Some(Eliminator::Rec(rec, _)) = self.eliminator(v) else {
             return false;
         };
-        let Some(args) = self.vals().spine_apps(v) else {
+        while self.vals().has_proj(v) {
+            v = match self.vals().spine(v) {
+                Spine::Apps { fun, .. } => fun,
+                Spine::Proj { prev, .. } => prev,
+                Spine::Empty => unreachable!(),
+            };
+        }
+        let Some(args) = self.vals().arguments(v) else {
             return false;
         };
         args.get(rec.major_idx()).is_some_and(|&major| {
             let m = self.known_whnf(major).unwrap_or(major);
             matches!(self.vals().kind(m), VT::NatLit | VT::Const(ConstKind::Ctor))
-                || (rec.all_inductives.first().copied() == self.ctx.export_file.name_cache.nat
-                    && !self.vals().has_free_bvar(m))
+                || !self.vals().has_free_bvar(m)
         })
     }
 
     pub(crate) fn iota_value(&mut self, depth: u32, v: V) -> Option<V> {
+        self.iota_value_go(depth, v, true)
+    }
+
+    fn iota_value_go(&mut self, depth: u32, v: V, speculative: bool) -> Option<V> {
         match self.iota_step(depth, v) {
             ForceStep::Reduced(r) => Some(r),
             ForceStep::Done => None,
             ForceStep::Descend(major, rule, args) => {
-                let major = self.force_all(depth, major);
+                let major = self.try_force(depth, major, speculative)?;
                 self.fire(depth, v, rule, &args, major)
             }
         }
